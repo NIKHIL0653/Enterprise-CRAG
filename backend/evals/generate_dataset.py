@@ -96,33 +96,43 @@ def get_mock_chunks(limit: int = 5) -> list[dict[str, Any]]:
     """Return synthetic mock chunks for testing and dry-run environments."""
     samples = [
         {
-            "chunk_id": "chunk_mock_1",
-            "doc_id": "doc_hr_1",
-            "doc_title": "Employee Benefits Handbook 2026",
-            "section_header": "Health and Wellness Stipend",
+            "chunk_id": "chunk_arch_1",
+            "doc_id": "doc_arch_1",
+            "doc_title": "Production CRAG Architecture Guide",
+            "section_header": "Hybrid Retrieval & RRF Fusion",
             "content": (
-                "Employees are eligible for a $500 quarterly wellness stipend that can be "
-                "used for gym memberships, fitness trackers, or mental wellness apps."
+                "The hybrid retriever combines 768-dimensional dense vector embeddings with PostgreSQL "
+                "BM25 full-text search using Reciprocal Rank Fusion (RRF) with constant k=60."
             ),
         },
         {
-            "chunk_id": "chunk_mock_2",
-            "doc_id": "doc_eng_1",
-            "doc_title": "Production Deployment Guide",
-            "section_header": "Zero-Downtime Migration Policy",
+            "chunk_id": "chunk_rerank_1",
+            "doc_id": "doc_rerank_1",
+            "doc_title": "Cross-Encoder Reranking Protocol",
+            "section_header": "Cohere Rerank v3.5 Optimization",
             "content": (
-                "All database schema migrations must be strictly backward compatible. Add columns "
-                "with defaults or as nullable first, deploy code, and backfill asynchronously."
+                "Cohere rerank-v3.5 acts as a cross-encoder stage that evaluates the top 15 candidates "
+                "from hybrid search and filters them down to the top 5 highest-signal chunks."
             ),
         },
         {
-            "chunk_id": "chunk_mock_3",
+            "chunk_id": "chunk_crag_1",
+            "doc_id": "doc_crag_1",
+            "doc_title": "Corrective RAG Node Specification",
+            "section_header": "Relevance Grading and Safe Fallback",
+            "content": (
+                "The relevance grading node concurrently scores each chunk using Gemini Flash; if all chunks "
+                "score below the relevance threshold, the pipeline routes to a safe fallback response instead of hallucinating."
+            ),
+        },
+        {
+            "chunk_id": "chunk_sec_1",
             "doc_id": "doc_sec_1",
-            "doc_title": "Information Security Architecture",
-            "section_header": "Access Control and MFA",
+            "doc_title": "Multi-Tenant Enterprise Security",
+            "section_header": "Document-Level ACL Enforcement",
             "content": (
-                "Hardware security keys (FIDO2/WebAuthn) are mandatory for all production cloud "
-                "console access and database administration."
+                "Access control is enforced at the database query level using PostgreSQL array overlap operators "
+                "to filter allowed_emails and allowed_domain, preventing unauthorized chunks from entering the reranker."
             ),
         },
     ]

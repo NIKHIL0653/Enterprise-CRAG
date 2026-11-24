@@ -45,6 +45,10 @@ def test_compute_faithfulness_score() -> None:
     score_partial = compute_faithfulness_score(answer_partial, contexts)
     assert 0.0 < score_partial < 1.0
 
+    # Safe fallback refusal on ungrounded query
+    fallback_ans = "I don't have sufficient documentation in the connected Google Workspace to answer your question."
+    assert compute_faithfulness_score(fallback_ans, [], category="negative_fallback") == 1.0
+
     # Empty inputs
     assert compute_faithfulness_score("", contexts) == 0.0
     assert compute_faithfulness_score(answer, []) == 0.0
@@ -128,7 +132,11 @@ def test_load_evaluation_dataset_fallback_missing_file() -> None:
     """Test fallback when specified dataset path does not exist."""
     dataset = load_evaluation_dataset("non_existent_file_path_12345.jsonl")
     assert len(dataset) >= 5
-    assert dataset[0]["category"] in {"policy", "stipend", "strategy", "engineering", "security", "negative_fallback"}
+    valid_categories = {
+        "architecture", "reranking", "guardrails", "caching", "security",
+        "negative_fallback", "policy", "stipend", "strategy", "engineering",
+    }
+    assert dataset[0]["category"] in valid_categories
 
 
 def test_generate_dataset_extract_json() -> None:
