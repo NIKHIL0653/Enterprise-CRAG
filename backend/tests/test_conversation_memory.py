@@ -193,3 +193,75 @@ def test_build_context_merges_contiguous_siblings() -> None:
     assert "[Doc: Security, §MFA]" in context
     assert "\n\n---\n\n" in context
 
+
+@pytest.mark.asyncio
+async def test_workspace_rag_graph_build_and_run() -> None:
+    """Test full WorkspaceRAGGraph compilation and end-to-end execution with mocks."""
+    from contextlib import nullcontext
+
+    from backend.agent.graph import WorkspaceRAGGraph
+
+    now = datetime.now(timezone.utc)
+    chunk = DocumentChunk(
+        chunk_id="g1",
+        doc_id="doc1",
+        doc_title="Remote Policy",
+        source_url="https://drive/1",
+        section_header="Stipend",
+        content="Employees receive a $1,500 home office stipend.",
+        token_count=15,
+        chunk_index=0,
+        allowed_emails=["alice@acme.com"],
+        created_at=now,
+        updated_at=now,
+    )
+
+    mock_retriever = MagicMock()
+    mock_retriever.retrieve = AsyncMock(return_value=[chunk])
+
+    mock_reranker = MagicMock()
+    mock_reranker.rerank = AsyncMock(return_value=[chunk])
+
+    # LLM responses in order: 1) grade_relevance, 2) generate_answer, 3) verify_faithfulness
+    r_grade = MagicMock(
+        text='{"grades": [{"index": 0, "relevant": true, "score": 0.95}]}',
+        usage_metadata=MagicMock(prompt_token_count=20, candidates_token_count=10, total_token_count=30),
+    )
+    r_gen = MagicMock(
+        text="Employees receive a $1,500 annual home office stipend.",
+        usage_metadata=MagicMock(prompt_token_count=30, candidates_token_count=12, total_token_count=42),
+    )
+    r_faith = MagicMock(
+        text='{"faithful": true, "score": 1.0, "issues": []}',
+        usage_metadata=MagicMock(prompt_token_count=25, candidates_token_count=8, total_token_count=33),
+    )
+    mock_llm = MagicMock()
+    mock_llm.generate_content_async = AsyncMock(side_effect=[r_grade, r_gen, r_faith])
+
+    mock_lf = MagicMock()
+    mock_span = MagicMock(trace_id="trace-abc-123")
+    mock_lf.start_as_current_observation = MagicMock(return_value=nullcontext(mock_span))
+    mock_lf.get_current_trace_id = MagicMock(return_value="trace-abc-123")
+    mock_lf.get_trace_url = MagicMock(return_value="https://cloud.langfuse.com/trace/trace-abc-123")
+    mock_lf.flush = MagicMock()
+
+    graph = WorkspaceRAGGraph(
+        retriever=mock_retriever,
+        reranker=mock_reranker,
+        llm_client=mock_llm,
+        langfuse_client=mock_lf,
+    )
+    graph.build_graph()
+
+    state = await graph.run(
+        question="What is the home office stipend?",
+        user_email="alice@acme.com",
+        session_id="sess-1",
+    )
+    assert state["is_relevant"] is True
+    assert state["is_faithful"] is True
+    assert "$1,500" in state["answer"]
+    assert state["trace_id"] == "trace-abc-123"
+    assert state["token_usage"]["total_tokens"] == 105
+
+

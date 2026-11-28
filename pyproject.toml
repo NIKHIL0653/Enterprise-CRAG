@@ -45,7 +45,7 @@ filterwarnings = [
 
 [tool.coverage.run]
 source = ["backend"]
-omit = ["backend/tests/*", "backend/evals/*"]
+omit = ["backend/tests/*", "backend/evals/*", "backend/verify_setup.py"]
 
 [tool.coverage.report]
 show_missing = true
