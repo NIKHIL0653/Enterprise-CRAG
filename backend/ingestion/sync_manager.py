@@ -143,21 +143,61 @@ class SyncManager:
                 )
                 failed += 1
 
-        if processed > 0:
+        # Reconcile deleted/trashed/unshared Drive documents
+        active_doc_ids = [f["id"] for f in files if f.get("id")]
+        deleted = await self._delete_stale_documents(active_doc_ids, log)
+
+        if processed > 0 or deleted > 0:
             try:
                 from backend.services.cache import QueryCacheManager
-                await QueryCacheManager.invalidate_for_docs(None, self._db_pool)
+
+                cache_mgr = QueryCacheManager(pool=self._pool, embedder=self._embedder)
+                await cache_mgr.invalidate_for_docs(self._pool)
             except Exception as exc:
                 log.warning("cache_invalidation_failed", error=str(exc))
 
         duration = time.monotonic() - start_time
         stats: dict[str, Any] = {
             "processed": processed,
+            "deleted": deleted,
             "failed": failed,
             "duration_seconds": round(duration, 2),
         }
         log.info("Full sync complete", **stats)
         return stats
+
+    async def _delete_stale_documents(self, active_doc_ids: list[str], log: Any) -> int:
+        """Delete Drive-synced documents that are no longer present in Drive."""
+        from backend.services.embedded_store import EmbeddedVectorStore
+
+        deleted = 0
+        try:
+            if isinstance(self._pool, EmbeddedVectorStore):
+                existing = await self._pool.list_documents()
+                active_set = set(active_doc_ids)
+                for doc in existing:
+                    doc_id = doc.get("doc_id", "")
+                    src = doc.get("source_url", "")
+                    if doc_id and doc_id not in active_set and not src.startswith("local://"):
+                        await self._pool.delete_document(doc_id)
+                        deleted += 1
+            else:
+                async with self._pool.acquire() as conn:
+                    if active_doc_ids:
+                        res: str = await conn.execute(
+                            "DELETE FROM documents WHERE doc_id != ALL($1::text[]) AND source_url NOT LIKE 'local://%'",
+                            active_doc_ids,
+                        )
+                    else:
+                        res = await conn.execute(
+                            "DELETE FROM documents WHERE source_url NOT LIKE 'local://%'"
+                        )
+                    deleted = int(res.split()[-1]) if res else 0
+            if deleted > 0:
+                log.info("stale_documents_deleted", count=deleted)
+        except Exception as exc:
+            log.error("stale_document_deletion_failed", error=str(exc), exc_info=True)
+        return deleted
 
     async def run_incremental_sync(
         self, page_token: str | None
@@ -227,7 +267,9 @@ class SyncManager:
         if processed > 0:
             try:
                 from backend.services.cache import QueryCacheManager
-                await QueryCacheManager.invalidate_for_docs(None, self._db_pool)
+
+                cache_mgr = QueryCacheManager(pool=self._pool, embedder=self._embedder)
+                await cache_mgr.invalidate_for_docs(self._pool)
             except Exception as exc:
                 log.warning("cache_invalidation_failed", error=str(exc))
 

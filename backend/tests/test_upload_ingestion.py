@@ -163,3 +163,56 @@ async def test_sync_manager_ingest_empty_file_fails() -> None:
             content_bytes=b"   ",
             owner_email="user@test.com",
         )
+
+
+@pytest.mark.asyncio
+async def test_full_sync_deletes_stale_drive_documents(tmp_path) -> None:
+    """Verify run_full_sync removes documents that were deleted from Google Drive."""
+    from backend.services.embedded_store import EmbeddedVectorStore
+
+    store = EmbeddedVectorStore(db_path=tmp_path / "sync_delete.db")
+    await store.upsert_document(
+        doc_id="drive_deleted_1",
+        title="old_paper.pdf",
+        source_url="https://drive.google.com/file/d/drive_deleted_1/view",
+        mime_type="application/pdf",
+        owner_email="user@test.com",
+    )
+    await store.upsert_document(
+        doc_id="drive_active_1",
+        title="active_policy.md",
+        source_url="https://drive.google.com/file/d/drive_active_1/view",
+        mime_type="text/markdown",
+        owner_email="user@test.com",
+    )
+
+    mock_drive = MagicMock()
+    mock_drive.get_all_files_in_folder = AsyncMock(
+        return_value=[
+            {
+                "id": "drive_active_1",
+                "name": "active_policy.md",
+                "mimeType": "text/markdown",
+                "webViewLink": "https://drive.google.com/file/d/drive_active_1/view",
+                "owners": [{"emailAddress": "user@test.com"}],
+                "modifiedTime": "2026-11-28T10:00:00Z",
+            }
+        ]
+    )
+    mock_drive.get_document_as_markdown = AsyncMock(return_value="# Policy\n\nActive content.")
+    mock_drive.get_file_permissions = AsyncMock(return_value=(["user@test.com"], None))
+
+    mock_chunker = MagicMock()
+    mock_chunker.chunk_document.return_value = []
+    mock_embedder = MagicMock()
+
+    manager = SyncManager(
+        db_pool=store,
+        drive_client=mock_drive,
+        chunker=mock_chunker,
+        embedder=mock_embedder,
+    )
+    stats = await manager.run_full_sync()
+    assert stats["deleted"] == 1
+    remaining = await store.list_documents()
+    assert [d["doc_id"] for d in remaining] == ["drive_active_1"]

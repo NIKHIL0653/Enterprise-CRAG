@@ -586,7 +586,8 @@
         const d = await res.json();
         if (!res.ok) throw new Error(d.error || d.detail || 'Sync failed');
         document.getElementById('syncText').textContent = 'Sync Drive';
-        addSystemMessage(`Sync complete — ${d.processed} document(s) indexed, ${d.failed} failed. Duration: ${d.duration_seconds}s.`);
+        const removed = d.deleted || 0;
+        addSystemMessage(`Sync complete — ${d.processed} indexed, ${removed} removed, ${d.failed} failed. Duration: ${d.duration_seconds}s.`);
         await loadDocuments();
       } catch (err) {
         addSystemMessage(`Sync failed: ${err.message}`);
