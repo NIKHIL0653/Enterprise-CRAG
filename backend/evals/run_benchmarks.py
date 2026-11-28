@@ -1,20 +1,17 @@
 """
-WorkspaceRAG Ragas Evaluation Suite.
+WorkspaceRAG Ragas & LLM-as-a-Judge Evaluation Suite.
 
-Modular evaluation pipeline patterned after `ragas-golden-dataset-pipeline`.
-Runs automated benchmark evaluations against golden and synthetic Q&A datasets,
-validates RAG triad metrics (Faithfulness, Answer Relevance, Context Precision),
-and reports metrics to Langfuse and GitHub Actions step summaries.
+Runs automated benchmark evaluations against the aligned golden Q&A dataset,
+validates RAG metrics (Faithfulness, Answer Relevance, Answer Correctness,
+Context Hit Rate), persists structured JSON reports for the Web UI, and
+reports metrics to Langfuse and GitHub Actions step summaries.
 
 Usage:
-    # In-process direct graph evaluation (default, no server required)
-    python backend/evals/run_benchmarks.py --mode direct
-
     # Dry-run evaluation (hermetic, zero external API calls for CI validation)
     python backend/evals/run_benchmarks.py --dry-run
 
-    # HTTP evaluation against a live running API
-    python backend/evals/run_benchmarks.py --mode http --api-url http://localhost:8000
+    # HTTP evaluation against a live running API with Gemini LLM-as-a-Judge
+    python backend/evals/run_benchmarks.py --api-url http://localhost:8000
 
     # Custom dataset evaluation
     python backend/evals/run_benchmarks.py --dataset backend/evals/datasets/golden_dataset.jsonl
@@ -28,6 +25,7 @@ import os
 import re
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -43,58 +41,66 @@ from backend.core.logging import get_logger
 log = get_logger(__name__)
 settings = get_settings()
 
+LATEST_RESULTS_PATH = Path(__file__).parent / "reports" / "latest_results.json"
+
 # ---------------------------------------------------------------------------
 # Golden Dataset (Default in-memory fallback)
 # ---------------------------------------------------------------------------
 GOLDEN_DATASET: list[dict[str, Any]] = [
     {
-        "category": "architecture",
-        "question": "How does the hybrid retriever merge dense vector and sparse keyword search results?",
+        "category": "policy",
+        "doc_title": "remote_work_policy.md",
+        "question": "What are the core collaboration hours for remote employees?",
         "ground_truth": (
-            "The hybrid retriever merges dense vector embeddings and sparse BM25 keyword search results "
-            "using Reciprocal Rank Fusion (RRF) with a constant k of 60."
+            "Employees are expected to be available for synchronous meetings between "
+            "10:00 AM and 3:00 PM EST, Monday through Friday."
         ),
         "user_email": "eval@example.com",
     },
     {
-        "category": "reranking",
-        "question": "What is the role of the Cohere rerank cross-encoder in the retrieval pipeline?",
+        "category": "policy",
+        "doc_title": "remote_work_policy.md",
+        "question": "How much is the annual home office equipment stipend and monthly internet subsidy?",
         "ground_truth": (
-            "The Cohere rerank cross-encoder evaluates the top 15 candidates retrieved from hybrid search "
-            "and filters them down to the top 5 highest-signal chunks in the retrieval pipeline."
+            "The company provides a $1,500 annual equipment allowance and a $75 per month "
+            "internet and utility subsidy."
         ),
         "user_email": "eval@example.com",
     },
     {
-        "category": "guardrails",
-        "question": "How does the Corrective RAG pipeline handle irrelevant document chunks?",
+        "category": "engineering",
+        "doc_title": "engineering_onboarding.md",
+        "question": "How many approvals and what automated checks are required before merging a PR to main?",
         "ground_truth": (
-            "The Corrective RAG pipeline uses a relevance grading node to evaluate document chunks; "
-            "if all chunks are irrelevant, it routes to a safe fallback response instead of hallucinating."
-        ),
-        "user_email": "eval@example.com",
-    },
-    {
-        "category": "caching",
-        "question": "What two-tier strategy does the semantic query cache use?",
-        "ground_truth": (
-            "The semantic query cache uses a two-tier strategy: first an exact SHA-256 hash match on "
-            "the normalized query, and second a semantic cosine similarity match within distance 0.16."
+            "Every PR to main requires at least 2 approvals (including 1 CODEOWNER) and must pass "
+            "ruff linting, mypy --strict type checking, and pytest with at least 60% code coverage."
         ),
         "user_email": "eval@example.com",
     },
     {
         "category": "security",
-        "question": "How does the retrieval query enforce document-level access control security?",
+        "doc_title": "security_incident_response.md",
+        "question": "How quickly must a suspected security incident be reported in Slack and Jira?",
         "ground_truth": (
-            "The retrieval query enforces document-level access control security by filtering allowed_emails "
-            "and allowed_domain directly in PostgreSQL to prevent unauthorized document chunks from entering the reranker."
+            "Suspected security incidents must be reported in Slack #incident-response within 15 minutes "
+            "and a formal Jira ticket (SEC project) must be filed within 1 hour for SEV-1 and SEV-2 events."
+        ),
+        "user_email": "eval@example.com",
+    },
+    {
+        "category": "strategy",
+        "doc_title": "product_strategy_okrs.md",
+        "question": "What are the Q4 P95 latency targets for uncached and cached queries?",
+        "ground_truth": (
+            "The Q4 targets are under 1,200 ms P95 latency for uncached RAG queries and "
+            "under 15 ms for exact cache hits."
         ),
         "user_email": "eval@example.com",
     },
     {
         "category": "negative_fallback",
-        "question": "What is the secret recipe for the cafeteria special sauce?",
+        "doc_title": "",
+        "question": "What is the secret recipe for the company cafeteria's special sauce?",
         "ground_truth": (
             "I don't have sufficient documentation in the connected Google Workspace to answer your question. "
             "Please check that the relevant documents are shared with the RAG system."
@@ -119,21 +125,31 @@ _REFUSAL_KEYWORDS = (
     "don't have enough information",
 )
 
+_JUDGE_PROMPT = """You are an impartial, strict AI evaluation judge for an Enterprise RAG system.
+
+Evaluate the generated answer across three dimensions on a 0.0 to 1.0 scale:
+1. "faithfulness": Are ALL factual claims in the Answer strictly supported by the Retrieved Contexts? (1.0 = completely grounded, 0.0 = contains unsupported/hallucinated claims).
+2. "answer_relevance": Does the Answer directly, clearly, and concisely address the Question? (1.0 = directly answers, 0.0 = off-topic).
+3. "answer_correctness": How accurately does the Answer capture the key facts in the Ground Truth? (1.0 = all key facts match, 0.0 = contradicts or misses key facts).
+
+Question: {question}
+Ground Truth: {ground_truth}
+Retrieved Contexts:
+{contexts}
+
+Generated Answer:
+{answer}
+
+Respond ONLY with valid JSON:
+{{"faithfulness": 0.0, "answer_relevance": 0.0, "answer_correctness": 0.0, "reasoning": "1-sentence summary"}}
+"""
+
 
 # ---------------------------------------------------------------------------
 # Dataset Loader
 # ---------------------------------------------------------------------------
 def load_evaluation_dataset(path: str | Path | None = None) -> list[dict[str, Any]]:
-    """Load evaluation Q&A pairs from a JSONL file.
-
-    Falls back to EVAL_DATASET_PATH, default golden_dataset.jsonl, or GOLDEN_DATASET.
-
-    Args:
-        path: Optional file path to a JSONL dataset.
-
-    Returns:
-        List of parsed sample dictionaries.
-    """
+    """Load evaluation Q&A pairs from a JSONL file."""
     dataset_file = path or os.getenv("EVAL_DATASET_PATH")
     if not dataset_file:
         default_file = Path(__file__).parent / "datasets" / "golden_dataset.jsonl"
@@ -160,7 +176,7 @@ def load_evaluation_dataset(path: str | Path | None = None) -> list[dict[str, An
 
 
 # ---------------------------------------------------------------------------
-# Metric Calculation
+# Metric Calculation (Heuristic + LLM-as-a-Judge)
 # ---------------------------------------------------------------------------
 def _tokenize(text: str) -> set[str]:
     """Extract lowercased alphanumeric tokens from text."""
@@ -168,34 +184,19 @@ def _tokenize(text: str) -> set[str]:
 
 
 def compute_faithfulness_score(answer: str, contexts: list[str], category: str = "") -> float:
-    """Compute faithfulness score of an answer against retrieved contexts.
-
-    Accredits correct safe fallback refusals as 1.0 (faithful refusal).
-    Evaluates grounded claim overlap against retrieved context chunks.
-
-    Args:
-        answer: The generated answer text.
-        contexts: List of retrieved context excerpt strings.
-        category: Sample category (e.g. 'negative_fallback').
-
-    Returns:
-        A float score between 0.0 and 1.0.
-    """
+    """Compute heuristic faithfulness score of an answer against retrieved contexts."""
     if not answer:
         return 0.0
 
     lower_ans = answer.lower()
     is_refusal = any(kw in lower_ans for kw in _REFUSAL_KEYWORDS)
 
-    # If it is a negative fallback query and correctly refused, score 1.0
     if category == "negative_fallback":
         return 1.0 if is_refusal else 0.0
 
-    # If the model refused on ungrounded query, score 1.0
     if is_refusal:
         return 1.0
 
-    # For positive answers, contexts must be present
     if not contexts:
         return 0.0
 
@@ -213,21 +214,12 @@ def _stem(word: str) -> str:
     """Apply lightweight suffix normalization to English tokens."""
     for suffix in ("ing", "tion", "tional", "er", "ed", "es", "s", "al", "ment", "ly"):
         if word.endswith(suffix) and len(word) > len(suffix) + 2:
-            return word[:-len(suffix)]
+            return word[: -len(suffix)]
     return word
 
 
 def compute_answer_relevance(question: str, answer: str, category: str = "") -> float:
-    """Compute answer relevance score assessing how directly the answer addresses the question.
-
-    Args:
-        question: The user's question string.
-        answer: The generated answer text.
-        category: Sample category.
-
-    Returns:
-        A float score between 0.0 and 1.0.
-    """
+    """Compute heuristic answer relevance score."""
     if not answer:
         return 0.0
 
@@ -240,6 +232,11 @@ def compute_answer_relevance(question: str, answer: str, category: str = "") -> 
     stopwords = {
         "what", "is", "the", "how", "does", "a", "an", "of", "and", "in",
         "to", "for", "on", "are", "with", "as", "by", "at", "from", "it",
+        "many", "much", "often", "which", "who", "where", "when", "why",
+        "do", "did", "can", "will", "must", "have", "has", "be", "been",
+        "about", "between", "during", "before", "after", "their", "they",
+        "this", "that", "or", "recommended", "maximum", "minimum", "quickly",
+        "required", "defines",
     }
     raw_q_tokens = _tokenize(question) - stopwords
     q_words = {_stem(w) for w in raw_q_tokens}
@@ -252,17 +249,109 @@ def compute_answer_relevance(question: str, answer: str, category: str = "") -> 
     return min(overlap / len(q_words), 1.0)
 
 
+def compute_context_hit(expected_doc_title: str, cited_titles: list[str], category: str = "") -> float:
+    """Check whether the expected source document appears in cited documents."""
+    if category == "negative_fallback" or not expected_doc_title:
+        return 1.0
+    expected_norm = expected_doc_title.strip().lower()
+    for title in cited_titles:
+        t_norm = title.strip().lower()
+        if expected_norm in t_norm or t_norm in expected_norm:
+            return 1.0
+    return 0.0
+
+
+def _extract_judge_json(text: str) -> dict[str, Any]:
+    """Extract JSON object from judge LLM response."""
+    match = re.search(r"\{.*\}", text, re.DOTALL)
+    if not match:
+        raise ValueError(f"No JSON found in judge output: {text!r}")
+    return json.loads(match.group())
+
+
+async def llm_judge_sample(
+    llm_client: Any,
+    question: str,
+    answer: str,
+    contexts: list[str],
+    ground_truth: str,
+    category: str = "",
+) -> dict[str, Any]:
+    """Score a single sample using Gemini LLM-as-a-Judge with safe refusal handling."""
+    lower_ans = (answer or "").lower()
+    is_refusal = any(kw in lower_ans for kw in _REFUSAL_KEYWORDS)
+
+    if category == "negative_fallback":
+        passed_refusal = 1.0 if is_refusal else 0.0
+        return {
+            "faithfulness": passed_refusal,
+            "answer_relevance": passed_refusal,
+            "answer_correctness": passed_refusal,
+            "reasoning": (
+                "Correctly refused to answer out-of-domain question."
+                if is_refusal
+                else "Failed guardrail: answered an out-of-domain question."
+            ),
+        }
+
+    if not answer or not llm_client:
+        return {
+            "faithfulness": compute_faithfulness_score(answer, contexts, category),
+            "answer_relevance": compute_answer_relevance(question, answer, category),
+            "answer_correctness": compute_answer_relevance(ground_truth, answer, category),
+            "reasoning": "Heuristic fallback scoring.",
+        }
+
+    ctx_block = "\n---\n".join(contexts) if contexts else "(No contexts retrieved)"
+    prompt = _JUDGE_PROMPT.format(
+        question=question,
+        ground_truth=ground_truth,
+        contexts=ctx_block,
+        answer=answer,
+    )
+    max_attempts = 4
+    for attempt in range(max_attempts):
+        try:
+            resp = await llm_client.generate_content_async(prompt)
+            parsed = _extract_judge_json(resp.text.strip())
+            return {
+                "faithfulness": round(max(0.0, min(1.0, float(parsed.get("faithfulness", 0.0)))), 4),
+                "answer_relevance": round(max(0.0, min(1.0, float(parsed.get("answer_relevance", 0.0)))), 4),
+                "answer_correctness": round(max(0.0, min(1.0, float(parsed.get("answer_correctness", 0.0)))), 4),
+                "reasoning": str(parsed.get("reasoning", "")).strip(),
+            }
+        except Exception as exc:
+            err_str = str(exc).lower()
+            is_rate_limit = "429" in err_str or "quota" in err_str or "resourceexhausted" in err_str
+            if is_rate_limit and attempt < max_attempts - 1:
+                delay = 2 ** (attempt + 1)
+                log.warning("llm_judge_rate_limited_retrying", attempt=attempt + 1, delay_s=delay)
+                await asyncio.sleep(delay)
+                continue
+            log.warning("llm_judge_fallback_to_heuristic", error=str(exc))
+            break
+
+    return {
+        "faithfulness": round(compute_faithfulness_score(answer, contexts, category), 4),
+        "answer_relevance": round(compute_answer_relevance(question, answer, category), 4),
+        "answer_correctness": round(compute_answer_relevance(ground_truth, answer, category), 4),
+        "reasoning": "Fallback heuristic scoring (judge unavailable).",
+    }
+
+
 # ---------------------------------------------------------------------------
-# Query Evaluators (HTTP, Direct In-Process, and Mock)
+# Query Evaluators (HTTP, Direct In-Process Graph, and Mock)
 # ---------------------------------------------------------------------------
 async def evaluate_single_query_http(
     client: httpx.AsyncClient,
     sample: dict[str, Any],
+    user_email_override: str | None = None,
 ) -> dict[str, Any]:
     """Execute a single evaluation query via HTTP SSE streaming."""
     start = time.monotonic()
     answer_parts: list[str] = []
     metadata: dict[str, Any] = {}
+    email = user_email_override or sample.get("user_email", "eval@example.com")
 
     try:
         async with client.stream(
@@ -270,7 +359,7 @@ async def evaluate_single_query_http(
             "/api/v1/query/",
             json={
                 "question": sample["question"],
-                "user_email": sample["user_email"],
+                "user_email": email,
                 "session_id": f"eval-{int(time.time())}",
             },
             timeout=60.0,
@@ -289,20 +378,23 @@ async def evaluate_single_query_http(
                         continue
                     except Exception:
                         pass
-                answer_parts.append(data_str)
+                answer_parts.append(data_str.replace("\\n", "\n"))
 
         answer = " ".join(answer_parts).strip()
         latency = (time.monotonic() - start) * 1000
+        citations = metadata.get("citations", [])
 
         return {
             "question": sample["question"],
             "answer": answer,
-            "contexts": [c.get("excerpt", "") for c in metadata.get("citations", [])],
+            "contexts": [c.get("excerpt", "") for c in citations if c.get("excerpt")],
+            "cited_titles": [c.get("doc_title", "") for c in citations if c.get("doc_title")],
+            "expected_doc_title": sample.get("doc_title", ""),
             "ground_truth": sample["ground_truth"],
             "category": sample.get("category", "general"),
             "total_tokens": metadata.get("total_tokens", 0),
             "cost_usd": metadata.get("cost_usd", 0.0),
-            "latency_ms": latency,
+            "latency_ms": round(latency, 1),
             "trace_id": metadata.get("session_id"),
         }
     except Exception as e:
@@ -311,6 +403,61 @@ async def evaluate_single_query_http(
             "question": sample["question"],
             "answer": "",
             "contexts": [],
+            "cited_titles": [],
+            "expected_doc_title": sample.get("doc_title", ""),
+            "ground_truth": sample["ground_truth"],
+            "category": sample.get("category", "general"),
+            "total_tokens": 0,
+            "cost_usd": 0.0,
+            "latency_ms": 0.0,
+            "trace_id": None,
+        }
+
+
+async def evaluate_single_query_graph(
+    rag_graph: Any,
+    sample: dict[str, Any],
+    user_email_override: str | None = None,
+) -> dict[str, Any]:
+    """Execute a single evaluation query directly against WorkspaceRAGGraph."""
+    start = time.monotonic()
+    email = user_email_override or sample.get("user_email", "eval@example.com")
+    session_id = f"eval-{int(time.time())}"
+    try:
+        state = await rag_graph.run(
+            question=sample["question"],
+            user_email=email,
+            session_id=session_id,
+        )
+        latency = (time.monotonic() - start) * 1000
+        raw_citations = state.get("citations") or []
+        citations = [
+            c.model_dump() if hasattr(c, "model_dump") else c
+            for c in raw_citations
+        ]
+        token_usage = state.get("token_usage") or {}
+        return {
+            "question": sample["question"],
+            "answer": (state.get("answer") or "").strip(),
+            "contexts": [c.get("excerpt", "") for c in citations if c.get("excerpt")],
+            "cited_titles": [c.get("doc_title", "") for c in citations if c.get("doc_title")],
+            "expected_doc_title": sample.get("doc_title", ""),
+            "ground_truth": sample["ground_truth"],
+            "category": sample.get("category", "general"),
+            "total_tokens": token_usage.get("total_tokens", 0),
+            "cost_usd": token_usage.get("total_cost_usd", 0.0),
+            "latency_ms": round(latency, 1),
+            "trace_id": state.get("trace_id") or session_id,
+            "trace_url": state.get("trace_url"),
+        }
+    except Exception as exc:
+        log.error("graph_eval_query_failed", question=sample["question"][:50], error=str(exc))
+        return {
+            "question": sample["question"],
+            "answer": "",
+            "contexts": [],
+            "cited_titles": [],
+            "expected_doc_title": sample.get("doc_title", ""),
             "ground_truth": sample["ground_truth"],
             "category": sample.get("category", "general"),
             "total_tokens": 0,
@@ -323,20 +470,25 @@ async def evaluate_single_query_http(
 async def evaluate_single_query_mock(sample: dict[str, Any]) -> dict[str, Any]:
     """Hermetic mock evaluator for CI regression testing without external API calls."""
     category = sample.get("category", "general")
+    expected_title = sample.get("doc_title", "")
     if category == "negative_fallback":
         answer = (
             "I don't have sufficient documentation in the connected Google Workspace to answer your question. "
             "Please check that the relevant documents are shared with the RAG system."
         )
         contexts = []
+        cited_titles = []
     else:
         answer = sample["ground_truth"]
         contexts = [sample["ground_truth"]]
+        cited_titles = [expected_title] if expected_title else []
 
     return {
         "question": sample["question"],
         "answer": answer,
         "contexts": contexts,
+        "cited_titles": cited_titles,
+        "expected_doc_title": expected_title,
         "ground_truth": sample["ground_truth"],
         "category": category,
         "total_tokens": 120,
@@ -346,7 +498,6 @@ async def evaluate_single_query_mock(sample: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-# Backwards compatibility alias for existing tests
 evaluate_single_query = evaluate_single_query_http
 
 
@@ -356,7 +507,7 @@ evaluate_single_query = evaluate_single_query_http
 def format_markdown_scorecard(metrics: dict[str, Any]) -> str:
     """Format evaluation metrics as a clean Markdown scorecard for CI summaries."""
     lines = [
-        "## RAGAS Golden Dataset Evaluation Scorecard",
+        "## RAG Evaluation Scorecard",
         "",
         "| Metric | Score | Target Threshold | Status |",
         "| :--- | :---: | :---: | :---: |",
@@ -366,6 +517,11 @@ def format_markdown_scorecard(metrics: dict[str, Any]) -> str:
         threshold = THRESHOLDS.get(metric, 0.0)
         status = "PASSED" if score >= threshold else "FAILED"
         lines.append(f"| **{metric.replace('_', ' ').title()}** | `{score:.4f}` | `{threshold:.2f}` | **{status}** |")
+
+    if "answer_correctness" in metrics:
+        lines.append(f"| **Answer Correctness** | `{metrics['answer_correctness']:.4f}` | `—` | **INFO** |")
+    if "context_hit_rate" in metrics:
+        lines.append(f"| **Context Hit Rate** | `{metrics['context_hit_rate']:.4f}` | `—` | **INFO** |")
 
     lines.extend([
         "",
@@ -389,21 +545,14 @@ async def run_evaluation(
     dataset_path: str | Path | None = None,
     dry_run: bool = False,
     output_markdown: str | Path | None = None,
+    rag_graph: Any = None,
+    user_email: str | None = None,
+    judge_mode: str = "llm",
+    save_report: bool = True,
 ) -> dict[str, Any]:
-    """Run the evaluation suite against the golden or custom dataset.
-
-    Args:
-        api_base_url: Base URL of running RAG API (used if dry_run=False).
-        dataset: In-memory list of evaluation samples (optional).
-        dataset_path: Path to .jsonl dataset file (optional).
-        dry_run: If True, executes hermetically using mock query responses.
-        output_markdown: Optional path to write Markdown scorecard.
-
-    Returns:
-        dict with per-metric average scores and pass/fail status.
-    """
+    """Run the evaluation suite and optionally persist latest_results.json."""
     active_dataset = dataset if dataset is not None else load_evaluation_dataset(dataset_path)
-    log.info("eval_suite_start", dataset_size=len(active_dataset), dry_run=dry_run)
+    log.info("eval_suite_start", dataset_size=len(active_dataset), dry_run=dry_run, judge_mode=judge_mode)
 
     langfuse = Langfuse(
         secret_key=settings.LANGFUSE_SECRET_KEY,
@@ -412,75 +561,122 @@ async def run_evaluation(
     )
 
     if dry_run:
-        tasks = [evaluate_single_query_mock(sample) for sample in active_dataset]
-        raw_results = await asyncio.gather(*tasks)
+        raw_results = await asyncio.gather(*[evaluate_single_query_mock(s) for s in active_dataset])
+    elif rag_graph is not None:
+        raw_results = []
+        for s in active_dataset:
+            raw_results.append(await evaluate_single_query_graph(rag_graph, s, user_email_override=user_email))
+            await asyncio.sleep(1.0)
     else:
         async with httpx.AsyncClient(base_url=api_base_url) as client:
-            tasks = [evaluate_single_query_http(client, sample) for sample in active_dataset]
-            raw_results = await asyncio.gather(*tasks)
+            raw_results = []
+            for s in active_dataset:
+                raw_results.append(await evaluate_single_query_http(client, s, user_email_override=user_email))
+                await asyncio.sleep(1.0)
+
+    llm_client = None
+    if not dry_run and judge_mode == "llm":
+        try:
+            import google.generativeai as genai
+
+            genai.configure(api_key=settings.GEMINI_API_KEY)
+            llm_client = genai.GenerativeModel(settings.GEMINI_MODEL)
+        except Exception as exc:
+            log.warning("eval_judge_init_failed", error=str(exc))
+
+    async def _score_one(result: dict[str, Any]) -> dict[str, Any]:
+        cat = result.get("category", "")
+        if llm_client is not None:
+            judged = await llm_judge_sample(
+                llm_client=llm_client,
+                question=result["question"],
+                answer=result["answer"],
+                contexts=result["contexts"],
+                ground_truth=result["ground_truth"],
+                category=cat,
+            )
+            faith = judged["faithfulness"]
+            rel = judged["answer_relevance"]
+            corr = judged["answer_correctness"]
+            reasoning = judged["reasoning"]
+        else:
+            faith = round(compute_faithfulness_score(result["answer"], result["contexts"], category=cat), 4)
+            rel = round(compute_answer_relevance(result["question"], result["answer"], category=cat), 4)
+            corr = round(compute_answer_relevance(result["ground_truth"], result["answer"], category=cat), 4)
+            reasoning = "Deterministic heuristic evaluation."
+
+        ctx_hit = compute_context_hit(
+            result.get("expected_doc_title", ""),
+            result.get("cited_titles", []),
+            category=cat,
+        )
+        passed_item = faith >= 0.75 and rel >= 0.70
+
+        return {
+            **result,
+            "faithfulness": faith,
+            "answer_relevance": rel,
+            "answer_correctness": corr,
+            "context_hit": ctx_hit,
+            "reasoning": reasoning,
+            "passed": passed_item,
+        }
 
     results = []
-    for result in raw_results:
-        faithfulness = compute_faithfulness_score(
-            result["answer"],
-            result["contexts"],
-            category=result.get("category", ""),
-        )
-        relevance = compute_answer_relevance(
-            result["question"],
-            result["answer"],
-            category=result.get("category", ""),
-        )
+    for r in raw_results:
+        results.append(await _score_one(r))
+        if llm_client is not None:
+            await asyncio.sleep(0.5)
 
-        results.append(
-            {
-                **result,
-                "faithfulness": faithfulness,
-                "answer_relevance": relevance,
-            }
-        )
+    if not dry_run:
+        score_fn = getattr(langfuse, "create_score", None) or getattr(langfuse, "score", None)
+        if score_fn:
+            for result in results:
+                trace_id = result.get("trace_id")
+                if trace_id:
+                    for metric_name in ("faithfulness", "answer_relevance", "answer_correctness", "context_hit"):
+                        try:
+                            score_fn(
+                                trace_id=trace_id,
+                                name=metric_name,
+                                value=result[metric_name],
+                                comment=f"Eval: {result['question'][:50]}",
+                            )
+                        except Exception as exc:
+                            log.warning("langfuse_score_failed", metric=metric_name, error=str(exc))
 
-        # Log score to Langfuse if trace_id is present
-        trace_id = result.get("trace_id")
-        if trace_id and not dry_run:
-            try:
-                langfuse.score(
-                    trace_id=trace_id,
-                    name="faithfulness",
-                    value=faithfulness,
-                    comment=f"Golden dataset eval: {result['question'][:50]}",
-                )
-                langfuse.score(
-                    trace_id=trace_id,
-                    name="answer_relevance",
-                    value=relevance,
-                    comment=f"Golden dataset eval: {result['question'][:50]}",
-                )
-            except Exception as exc:
-                log.warning("langfuse_score_failed", error=str(exc))
-
-    avg_faithfulness = sum(r["faithfulness"] for r in results) / len(results) if results else 0.0
-    avg_relevance = sum(r["answer_relevance"] for r in results) / len(results) if results else 0.0
-    avg_latency = sum(r.get("latency_ms", 0) for r in results) / len(results) if results else 0.0
+    n = len(results)
+    avg_faithfulness = sum(r["faithfulness"] for r in results) / n if n else 0.0
+    avg_relevance = sum(r["answer_relevance"] for r in results) / n if n else 0.0
+    avg_correctness = sum(r["answer_correctness"] for r in results) / n if n else 0.0
+    avg_ctx_hit = sum(r["context_hit"] for r in results) / n if n else 0.0
+    avg_latency = sum(r.get("latency_ms", 0) for r in results) / n if n else 0.0
     total_tokens = sum(r.get("total_tokens", 0) for r in results)
     total_cost = sum(r.get("cost_usd", 0.0) for r in results)
 
-    metrics = {
+    neg_items = [r for r in results if r.get("category") == "negative_fallback"]
+    neg_passed = sum(1 for r in neg_items if r["passed"])
+
+    metrics: dict[str, Any] = {
+        "evaluated_at": datetime.now(timezone.utc).isoformat(),
+        "judge_mode": "llm" if llm_client is not None else "heuristic",
         "faithfulness": round(avg_faithfulness, 4),
         "answer_relevance": round(avg_relevance, 4),
+        "answer_correctness": round(avg_correctness, 4),
+        "context_hit_rate": round(avg_ctx_hit, 4),
+        "guardrail_passed": neg_passed,
+        "guardrail_total": len(neg_items),
         "avg_latency_ms": round(avg_latency, 1),
         "total_tokens": total_tokens,
         "total_cost_usd": round(total_cost, 6),
-        "num_samples": len(results),
+        "num_samples": n,
     }
 
-    all_pass = all(
-        metrics[metric] >= threshold
-        for metric, threshold in THRESHOLDS.items()
-    )
+    all_pass = all(metrics[m] >= t for m, t in THRESHOLDS.items())
     metrics["passed"] = all_pass
+    metrics["results"] = results
 
-    log.info("eval_suite_complete", **metrics)
+    log.info("eval_suite_complete", **{k: v for k, v in metrics.items() if k != "results"})
 
     if not dry_run:
         try:
@@ -488,15 +684,23 @@ async def run_evaluation(
         except Exception:
             pass
 
-    # Print summary table
+    if save_report and not dry_run:
+        try:
+            LATEST_RESULTS_PATH.parent.mkdir(parents=True, exist_ok=True)
+            LATEST_RESULTS_PATH.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+        except Exception as exc:
+            log.warning("failed_to_save_eval_report", error=str(exc))
+
     print("\n" + "=" * 60)
-    print("  RAGAS EVALUATION RESULTS")
+    print("  RAG EVALUATION RESULTS")
     print("=" * 60)
     for metric, score in metrics.items():
         if metric in THRESHOLDS:
             threshold = THRESHOLDS[metric]
             status = "PASS" if score >= threshold else "FAIL"
             print(f"  {metric:<25} {score:.4f}  (threshold: {threshold})  [{status}]")
+    print(f"  {'answer_correctness':<25} {metrics['answer_correctness']:.4f}")
+    print(f"  {'context_hit_rate':<25} {metrics['context_hit_rate']:.4f}")
     print("-" * 60)
     print(f"  Avg Latency:              {metrics['avg_latency_ms']} ms")
     print(f"  Total Tokens Consumed:    {metrics['total_tokens']}")
@@ -506,7 +710,6 @@ async def run_evaluation(
     print(f"  Overall: {'ALL TESTS PASSED' if all_pass else 'TESTS FAILED'}")
     print("=" * 60 + "\n")
 
-    # Render and save Markdown scorecard
     scorecard_md = format_markdown_scorecard(metrics)
     if output_markdown:
         out_p = Path(output_markdown)
@@ -524,8 +727,81 @@ async def run_evaluation(
     return metrics
 
 
+async def build_direct_graph_and_ingest(
+    ingest_dir: str | Path | None = None,
+    owner_email: str = "eval@example.com",
+) -> Any:
+    """Build an in-process WorkspaceRAGGraph backed by EmbeddedVectorStore for CI."""
+    import tempfile
+
+    import google.generativeai as genai
+
+    from backend.agent import WorkspaceRAGGraph
+    from backend.ingestion.chunker import SemanticMarkdownChunker
+    from backend.ingestion.embedder import GeminiEmbedder
+    from backend.ingestion.sync_manager import SyncManager
+    from backend.retrieval.hybrid_retriever import HybridRetriever
+    from backend.retrieval.reranker import CohereReranker
+    from backend.services.embedded_store import EmbeddedVectorStore
+
+    db_file = Path(tempfile.gettempdir()) / "ci_eval_rag.db"
+    if db_file.exists():
+        db_file.unlink()
+    store = EmbeddedVectorStore(db_path=db_file)
+
+    genai.configure(api_key=settings.GEMINI_API_KEY)
+    llm_client = genai.GenerativeModel(settings.GEMINI_MODEL)
+    langfuse_client = Langfuse(
+        secret_key=settings.LANGFUSE_SECRET_KEY,
+        public_key=settings.LANGFUSE_PUBLIC_KEY,
+        host=settings.LANGFUSE_HOST,
+    )
+    chunker = SemanticMarkdownChunker()
+    embedder = GeminiEmbedder()
+    retriever = HybridRetriever(db_pool=store, embedder=embedder, rrf_k=settings.RRF_K)
+    reranker = CohereReranker()
+
+    if ingest_dir:
+        corpus_path = Path(ingest_dir)
+        if corpus_path.is_dir():
+            sync_mgr = SyncManager(
+                db_pool=store,
+                drive_client=None,  # type: ignore[arg-type]
+                chunker=chunker,
+                embedder=embedder,
+            )
+            for file_path in sorted(corpus_path.iterdir()):
+                if file_path.is_file() and file_path.suffix.lower() in (".md", ".txt", ".pdf", ".docx", ".csv"):
+                    await sync_mgr.ingest_file(
+                        filename=file_path.name,
+                        content_bytes=file_path.read_bytes(),
+                        owner_email=owner_email,
+                    )
+
+    graph = WorkspaceRAGGraph(
+        retriever=retriever,
+        reranker=reranker,
+        llm_client=llm_client,
+        langfuse_client=langfuse_client,
+    )
+    graph.build_graph()
+    return graph
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run Ragas benchmark evaluation suite.")
+    parser = argparse.ArgumentParser(description="Run RAG benchmark evaluation suite.")
+    parser.add_argument(
+        "--mode",
+        choices=("http", "direct"),
+        default="http",
+        help="Execution mode: 'http' against running API or 'direct' in-process.",
+    )
+    parser.add_argument(
+        "--ingest-dir",
+        type=str,
+        default=None,
+        help="Optional directory of corpus files to ingest in 'direct' mode.",
+    )
     parser.add_argument(
         "--api-url",
         type=str,
@@ -544,6 +820,12 @@ def main() -> None:
         help="Run hermetically using mock query responses (for CI without external services).",
     )
     parser.add_argument(
+        "--judge",
+        choices=("llm", "heuristic"),
+        default="llm",
+        help="Scoring mode for live runs (default: llm).",
+    )
+    parser.add_argument(
         "--output-markdown",
         type=str,
         default=None,
@@ -551,14 +833,20 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    metrics = asyncio.run(
-        run_evaluation(
+    async def _run() -> dict[str, Any]:
+        rag_graph = None
+        if not args.dry_run and args.mode == "direct":
+            rag_graph = await build_direct_graph_and_ingest(args.ingest_dir)
+        return await run_evaluation(
             api_base_url=args.api_url,
             dataset_path=args.dataset,
             dry_run=args.dry_run,
             output_markdown=args.output_markdown,
+            rag_graph=rag_graph,
+            judge_mode=args.judge,
         )
-    )
+
+    metrics = asyncio.run(_run())
     sys.exit(0 if metrics["passed"] else 1)
 
 

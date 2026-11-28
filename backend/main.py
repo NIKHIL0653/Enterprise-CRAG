@@ -21,7 +21,7 @@ from fastapi.responses import FileResponse
 
 from backend.agent import WorkspaceRAGGraph
 from backend.api.middleware import RequestLoggingMiddleware, add_error_handlers
-from backend.api.v1 import query_router, sync_router
+from backend.api.v1 import evals_router, query_router, sync_router
 from backend.core.config import get_settings
 from backend.core.logging import get_logger
 from backend.ingestion import SyncManager
@@ -197,6 +197,7 @@ def create_app() -> FastAPI:
     # --- Routers ---
     app.include_router(query_router, prefix="/api/v1")
     app.include_router(sync_router, prefix="/api/v1")
+    app.include_router(evals_router, prefix="/api/v1")
 
     # --- Web UI & Root endpoints ---
     frontend_path = Path(__file__).parent.parent / "frontend" / "index.html"

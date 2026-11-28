@@ -8,6 +8,7 @@ Langfuse trace for end-to-end observability.
 from __future__ import annotations
 
 import functools
+import os
 import uuid
 from typing import Any
 
@@ -280,12 +281,23 @@ class WorkspaceRAGGraph:
         }
 
         try:
+            env_name = "ci" if os.getenv("GITHUB_ACTIONS") == "true" else "local"
             with self._langfuse.start_as_current_observation(
                 name="workspace-rag-pipeline",
                 as_type="chain",
                 input={"question": question, "user_email": user_email},
-                metadata={"model": settings.GEMINI_MODEL, "session_id": session_id},
+                metadata={
+                    "model": settings.GEMINI_MODEL,
+                    "session_id": session_id,
+                    "environment": env_name,
+                    "git_sha": os.getenv("GITHUB_SHA", "local")[:8],
+                },
             ) as span:
+                real_trace_id = (
+                    self._langfuse.get_current_trace_id()
+                    if hasattr(self._langfuse, "get_current_trace_id")
+                    else None
+                ) or getattr(span, "trace_id", None) or trace_id
                 try:
                     final_state: RAGState = await self._compiled.ainvoke(initial_state)
                 except Exception as exc:
@@ -293,6 +305,13 @@ class WorkspaceRAGGraph:
                     span.update(output={"error": str(exc)}, level="ERROR")
                     self._langfuse.flush()
                     raise RuntimeError(f"RAG pipeline failed: {exc}") from exc
+
+                final_state["trace_id"] = real_trace_id
+                if hasattr(self._langfuse, "get_trace_url"):
+                    try:
+                        final_state["trace_url"] = self._langfuse.get_trace_url(trace_id=real_trace_id)
+                    except Exception:
+                        pass
 
                 token_usage = final_state.get("token_usage") or {}
                 prompt_tok = int(token_usage.get("prompt_tokens", 0))

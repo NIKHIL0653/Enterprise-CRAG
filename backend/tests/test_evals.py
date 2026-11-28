@@ -1,10 +1,13 @@
 """Unit tests for offline evaluation suite utilities and dataset contracts."""
 from __future__ import annotations
 
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
+from backend.api.v1.evals import router as evals_router
 from backend.evals.generate_dataset import (
     extract_json,
     generate_dataset,
@@ -13,8 +16,10 @@ from backend.evals.generate_dataset import (
 from backend.evals.run_benchmarks import (
     GOLDEN_DATASET,
     compute_answer_relevance,
+    compute_context_hit,
     compute_faithfulness_score,
     evaluate_single_query,
+    llm_judge_sample,
     load_evaluation_dataset,
 )
 
@@ -167,4 +172,142 @@ async def test_generate_dataset_dry_run(tmp_path) -> None:
     first_item = lines[0]
     assert "question" in first_item
     assert "ground_truth" in first_item
+
+
+def test_compute_context_hit() -> None:
+    """Test source document citation hit matching."""
+    assert compute_context_hit("remote_work_policy.md", ["remote_work_policy.md"]) == 1.0
+    assert compute_context_hit("remote_work_policy.md", ["engineering_onboarding.md"]) == 0.0
+    assert compute_context_hit("", [], category="negative_fallback") == 1.0
+
+
+@pytest.mark.asyncio
+async def test_llm_judge_sample_mocked() -> None:
+    """Test LLM-as-a-Judge JSON parsing and negative_fallback handling."""
+    mock_llm = MagicMock()
+    mock_resp = MagicMock()
+    mock_resp.text = '{"faithfulness": 0.95, "answer_relevance": 0.9, "answer_correctness": 0.88, "reasoning": "Accurate."}'
+    mock_llm.generate_content_async = AsyncMock(return_value=mock_resp)
+
+    scored = await llm_judge_sample(
+        llm_client=mock_llm,
+        question="What is the stipend?",
+        answer="The stipend is $1,500 per year.",
+        contexts=["Annual Equipment Allowance: $1,500 per calendar year."],
+        ground_truth="The company provides a $1,500 annual equipment allowance.",
+        category="policy",
+    )
+    assert scored["faithfulness"] == 0.95
+    assert scored["answer_relevance"] == 0.9
+    assert scored["answer_correctness"] == 0.88
+    assert scored["reasoning"] == "Accurate."
+
+    neg = await llm_judge_sample(
+        llm_client=mock_llm,
+        question="What is the cafeteria sauce?",
+        answer="I don't have sufficient documentation to answer this.",
+        contexts=[],
+        ground_truth="I don't have sufficient documentation.",
+        category="negative_fallback",
+    )
+    assert neg["faithfulness"] == 1.0
+
+
+def test_evals_latest_endpoint() -> None:
+    """Test GET /api/v1/evals/latest returns valid JSON structure."""
+    test_app = FastAPI()
+    test_app.include_router(evals_router, prefix="/api/v1")
+    client = TestClient(test_app)
+    resp = client.get("/api/v1/evals/latest")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert "has_results" in data
+    assert "num_samples" in data
+
+
+@pytest.mark.asyncio
+async def test_batched_grade_relevance_node() -> None:
+    """Test batched relevance grading parses multi-chunk JSON in a single call."""
+    from backend.agent.nodes import grade_relevance_node
+    from backend.models import DocumentChunk
+
+    chunks = [
+        DocumentChunk(
+            chunk_id="c1",
+            doc_id="d1",
+            doc_title="policy.md",
+            source_url="https://example.com/1",
+            content="Home office stipend is $1500.",
+            token_count=10,
+            chunk_index=0,
+        ),
+        DocumentChunk(
+            chunk_id="c2",
+            doc_id="d2",
+            doc_title="paper.pdf",
+            source_url="https://example.com/2",
+            content="Unrelated attention mechanism equation.",
+            token_count=10,
+            chunk_index=0,
+        ),
+    ]
+    mock_llm = MagicMock()
+    mock_resp = MagicMock()
+    mock_resp.text = '{"grades": [{"index": 0, "relevant": true, "score": 0.92}, {"index": 1, "relevant": false, "score": 0.1}]}'
+    mock_resp.usage_metadata = None
+    mock_llm.generate_content_async = AsyncMock(return_value=mock_resp)
+
+    out = await grade_relevance_node(
+        state={"question": "What is the stipend?", "retrieved_docs": chunks},
+        llm_client=mock_llm,
+    )
+    assert out["is_relevant"] is True
+    assert len(out["relevant_docs"]) == 1
+    assert out["relevant_docs"][0].chunk_id == "c1"
+    assert mock_llm.generate_content_async.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_run_evaluation_logs_langfuse_scores(monkeypatch) -> None:
+    """Verify run_evaluation attaches 4 metrics via Langfuse create_score()."""
+    from backend.evals import run_benchmarks
+
+    mock_lf = MagicMock()
+    mock_lf.create_score = MagicMock()
+    mock_lf.flush = MagicMock()
+    monkeypatch.setattr(run_benchmarks, "Langfuse", MagicMock(return_value=mock_lf))
+
+    mock_graph = MagicMock()
+    mock_graph.run = AsyncMock(
+        return_value={
+            "answer": "The stipend is $1,500 per year.",
+            "citations": [{"doc_title": "remote_work_policy.md", "excerpt": "$1,500 annual allowance"}],
+            "token_usage": {"total_tokens": 50, "total_cost_usd": 0.0001},
+            "trace_id": "otel-trace-1234",
+            "trace_url": "https://cloud.langfuse.com/trace/otel-trace-1234",
+        }
+    )
+
+    sample = [
+        {
+            "category": "policy",
+            "doc_title": "remote_work_policy.md",
+            "question": "What is the stipend?",
+            "ground_truth": "The stipend is $1,500 per year.",
+            "user_email": "eval@example.com",
+        }
+    ]
+    metrics = await run_benchmarks.run_evaluation(
+        dataset=sample,
+        dry_run=False,
+        rag_graph=mock_graph,
+        judge_mode="heuristic",
+        save_report=False,
+    )
+    assert metrics["num_samples"] == 1
+    assert mock_lf.create_score.call_count == 4
+    logged_names = {c.kwargs["name"] for c in mock_lf.create_score.call_args_list}
+    assert logged_names == {"faithfulness", "answer_relevance", "answer_correctness", "context_hit"}
+    assert all(c.kwargs["trace_id"] == "otel-trace-1234" for c in mock_lf.create_score.call_args_list)
+
 

@@ -30,7 +30,8 @@ services:
     container_name: workspace_rag_api
     restart: unless-stopped
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       # Override DATABASE_URL to point to the Docker Compose postgres service
       DATABASE_URL: "postgresql://raguser:ragpassword@postgres:5432/workspace_rag"
@@ -48,26 +49,6 @@ services:
       interval: 30s
       timeout: 10s
       retries: 3
-
-  # ─────────────────────────────────────────────
-  # WorkspaceRAG Streamlit Frontend UI
-  # ─────────────────────────────────────────────
-  ui:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: workspace_rag_ui
-    restart: unless-stopped
-    command: ["streamlit", "run", "streamlit_app.py", "--server.port=8501", "--server.address=0.0.0.0"]
-    environment:
-      - API_BASE=http://api:8000
-    ports:
-      - "8501:8501"
-    volumes:
-      - ./streamlit_app.py:/app/streamlit_app.py
-    depends_on:
-      api:
-        condition: service_healthy
 
 volumes:
   postgres_data:

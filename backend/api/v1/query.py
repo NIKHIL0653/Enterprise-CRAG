@@ -85,7 +85,7 @@ async def _stream_rag_response(
         cached = await cache_manager.lookup(body.question, str(body.user_email))
         if cached:
             cached_answer: str = cached["answer"]
-            words = cached_answer.split(" ")
+            words = cached_answer.replace("\n", "\\n").split(" ")
             for word in words:
                 yield _sse_event(word)
                 await asyncio.sleep(0.005)
@@ -125,8 +125,8 @@ async def _stream_rag_response(
 
     answer: str = final_state.get("answer") or ""
 
-    # Stream tokens smoothly for a responsive UI.
-    words = answer.split(" ")
+    # Stream tokens smoothly while preserving newlines across SSE frames.
+    words = answer.replace("\n", "\\n").split(" ")
     for word in words:
         yield _sse_event(word)
         await asyncio.sleep(0.01)

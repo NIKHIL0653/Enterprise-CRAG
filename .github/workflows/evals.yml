@@ -1,16 +1,16 @@
-name: LLM Evaluations & Benchmarks
+name: LLM Evaluations & Langfuse Benchmarks
 
 on:
   workflow_dispatch:
     inputs:
-      api_url:
-        description: "Target RAG API Base URL (leave empty for in-process hermetic run)"
-        required: false
-        default: ""
       dataset:
         description: "Path to evaluation dataset (.jsonl)"
         required: false
         default: "backend/evals/datasets/golden_dataset.jsonl"
+      ingest_dir:
+        description: "Directory of documents to ingest for direct CI evaluation"
+        required: false
+        default: "data/demo_workspace"
   schedule:
     # Run nightly at 02:00 UTC
     - cron: "0 2 * * *"
@@ -20,7 +20,7 @@ env:
 
 jobs:
   evals:
-    name: Golden Dataset Benchmarks (Ragas & Langfuse)
+    name: Golden Dataset Evals (Langfuse Observed)
     runs-on: ubuntu-latest
 
     steps:
@@ -36,31 +36,38 @@ jobs:
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt httpx pytest ruff
+          pip install -r requirements.txt
 
-      - name: Run Evals Unit Tests
+      - name: Execute Live RAG Evals (or Dry-Run if Secrets Unset)
         env:
           PYTHONPATH: .
-          GEMINI_API_KEY: test_gemini_key
-          COHERE_API_KEY: test_cohere_key
-          LANGFUSE_SECRET_KEY: test_lf_secret
-          LANGFUSE_PUBLIC_KEY: test_lf_public
-          GOOGLE_SERVICE_ACCOUNT_JSON: /tmp/fake_sa.json
-          GOOGLE_DRIVE_FOLDER_ID: test_drive_folder
+          GOOGLE_SERVICE_ACCOUNT_JSON: /tmp/unused.json
+          GOOGLE_DRIVE_FOLDER_ID: unused_folder
+          DATABASE_URL: postgresql://unused:unused@localhost:5432/unused
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
+          LANGFUSE_SECRET_KEY: ${{ secrets.LANGFUSE_SECRET_KEY }}
+          LANGFUSE_PUBLIC_KEY: ${{ secrets.LANGFUSE_PUBLIC_KEY }}
+          LANGFUSE_HOST: ${{ vars.LANGFUSE_HOST || 'https://cloud.langfuse.com' }}
         run: |
-          pytest backend/tests/test_evals.py -v --tb=short
-
-      - name: Execute RAGAS Golden Dataset Benchmarks
-        env:
-          PYTHONPATH: .
-          LANGFUSE_SECRET_KEY: ${{ secrets.LANGFUSE_SECRET_KEY || 'test_lf_secret' }}
-          LANGFUSE_PUBLIC_KEY: ${{ secrets.LANGFUSE_PUBLIC_KEY || 'test_lf_public' }}
-          LANGFUSE_HOST: https://cloud.langfuse.com
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY || 'test_gemini_key' }}
-          COHERE_API_KEY: ${{ secrets.COHERE_API_KEY || 'test_cohere_key' }}
-        run: |
-          if [ -n "${{ github.event.inputs.api_url }}" ]; then
-            python backend/evals/run_benchmarks.py --api-url "${{ github.event.inputs.api_url }}" --dataset "${{ github.event.inputs.dataset || 'backend/evals/datasets/golden_dataset.jsonl' }}"
+          DATASET="${{ github.event.inputs.dataset || 'backend/evals/datasets/golden_dataset.jsonl' }}"
+          INGEST_DIR="${{ github.event.inputs.ingest_dir || 'data/demo_workspace' }}"
+          if [ -n "$GEMINI_API_KEY" ] && [ -n "$COHERE_API_KEY" ]; then
+            python backend/evals/run_benchmarks.py \
+              --mode direct \
+              --ingest-dir "$INGEST_DIR" \
+              --dataset "$DATASET" \
+              --output-markdown eval_report.md
           else
-            python backend/evals/run_benchmarks.py --dry-run --dataset "backend/evals/datasets/golden_dataset.jsonl"
+            echo "Live API secrets not configured; running hermetic dry-run." >> "$GITHUB_STEP_SUMMARY"
+            GEMINI_API_KEY=test_key COHERE_API_KEY=test_key LANGFUSE_SECRET_KEY=test_lf LANGFUSE_PUBLIC_KEY=test_lf \
+              python backend/evals/run_benchmarks.py --dry-run --dataset "$DATASET" --output-markdown eval_report.md
           fi
+
+      - name: Upload Evaluation Scorecard Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-scorecard
+          path: eval_report.md
+          if-no-files-found: ignore

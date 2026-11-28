@@ -13,7 +13,8 @@ Example::
 
 from __future__ import annotations
 
+from backend.api.v1.evals import router as evals_router
 from backend.api.v1.query import router as query_router
 from backend.api.v1.sync import router as sync_router
 
-__all__: list[str] = ["query_router", "sync_router"]
+__all__: list[str] = ["evals_router", "query_router", "sync_router"]

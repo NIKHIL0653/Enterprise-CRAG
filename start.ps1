@@ -81,17 +81,17 @@ if ($apiHealthy) {
     Write-Warning "Backend API did not respond with 'ok' within 30s. Check logs with: docker compose logs api"
 }
 
-# 4. Launch Streamlit UI
-Write-Host "[4/4] Opening Streamlit UI in default browser..." -ForegroundColor Yellow
-Write-Host "UI is running at http://localhost:8501" -ForegroundColor Cyan
+# 4. Launch Web UI
+Write-Host "[4/4] Opening Web UI in default browser..." -ForegroundColor Yellow
+Write-Host "UI is running at http://localhost:8000/chat" -ForegroundColor Cyan
 try {
-    Start-Process "http://localhost:8501"
+    Start-Process "http://localhost:8000/chat"
 } catch {
-    Write-Host "Please open http://localhost:8501 in your browser." -ForegroundColor Green
+    Write-Host "Please open http://localhost:8000/chat in your browser." -ForegroundColor Green
 }
 
 Write-Host "`n==========================================" -ForegroundColor Green
-Write-Host "  WorkspaceRAG is live at http://localhost:8501" -ForegroundColor Green
+Write-Host "  WorkspaceRAG is live at http://localhost:8000/chat" -ForegroundColor Green
 Write-Host "==========================================" -ForegroundColor Green
 Write-Host "To view container logs:  docker compose logs -f"
 Write-Host "To stop all services:    docker compose down"

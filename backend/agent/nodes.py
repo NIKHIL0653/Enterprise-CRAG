@@ -63,37 +63,35 @@ async def _gemini_generate_with_usage(
     llm_client: Any,
     prompt: str,
 ) -> tuple[str, dict[str, int]]:
-    """Call the Gemini generate API and return response text and token counts.
-
-    Args:
-        llm_client: A configured ``google.generativeai.GenerativeModel`` instance.
-        prompt: Full prompt string to send.
-
-    Returns:
-        Tuple of (stripped response text, usage dict with prompt_tokens,
-        completion_tokens, and total_tokens).
-
-    Raises:
-        RuntimeError: If the Gemini call fails.
-    """
+    """Call the Gemini generate API with 429 backoff and return text + token counts."""
     usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-    try:
-        response = await llm_client.generate_content_async(prompt)
-        text = response.text.strip()
-        metadata = getattr(response, "usage_metadata", None)
-        if metadata:
-            usage["prompt_tokens"] = getattr(metadata, "prompt_token_count", 0) or 0
-            usage["completion_tokens"] = getattr(metadata, "candidates_token_count", 0) or 0
-            usage["total_tokens"] = getattr(metadata, "total_token_count", 0) or 0
-        else:
-            prompt_est = max(1, len(prompt.split()))
-            comp_est = max(1, len(text.split()))
-            usage["prompt_tokens"] = prompt_est
-            usage["completion_tokens"] = comp_est
-            usage["total_tokens"] = prompt_est + comp_est
-        return text, usage
-    except Exception as exc:
-        raise RuntimeError(f"Gemini generation failed: {exc}") from exc
+    max_attempts = 4
+    for attempt in range(max_attempts):
+        try:
+            response = await llm_client.generate_content_async(prompt)
+            text = response.text.strip()
+            metadata = getattr(response, "usage_metadata", None)
+            if metadata:
+                usage["prompt_tokens"] = getattr(metadata, "prompt_token_count", 0) or 0
+                usage["completion_tokens"] = getattr(metadata, "candidates_token_count", 0) or 0
+                usage["total_tokens"] = getattr(metadata, "total_token_count", 0) or 0
+            else:
+                prompt_est = max(1, len(prompt.split()))
+                comp_est = max(1, len(text.split()))
+                usage["prompt_tokens"] = prompt_est
+                usage["completion_tokens"] = comp_est
+                usage["total_tokens"] = prompt_est + comp_est
+            return text, usage
+        except Exception as exc:
+            err_str = str(exc).lower()
+            is_rate_limit = "429" in err_str or "quota" in err_str or "resourceexhausted" in err_str
+            if is_rate_limit and attempt < max_attempts - 1:
+                delay = 2 ** (attempt + 1)
+                log.warning("gemini_rate_limited_retrying", attempt=attempt + 1, delay_s=delay)
+                await asyncio.sleep(delay)
+                continue
+            raise RuntimeError(f"Gemini generation failed: {exc}") from exc
+    raise RuntimeError("Gemini generation failed after retries.")
 
 
 async def _gemini_generate(llm_client: Any, prompt: str) -> str:
@@ -330,49 +328,84 @@ async def grade_relevance_node(
     llm_client: Any,
     langfuse_client: Any = None,
 ) -> dict[str, Any]:
-    """Grade each retrieved chunk for relevance to the user question.
+    """Grade all retrieved chunks in a single batched Gemini call.
 
-    For every chunk in ``state["retrieved_docs"]`` a Gemini call is made using
-    the relevance-grading prompt. Scores are averaged; chunks whose JSON reply
-    has ``"relevant": true`` are retained in ``relevant_docs``. If the average
-    score exceeds ``RELEVANCE_THRESHOLD`` **and** at least one chunk is
-    relevant, ``is_relevant`` is set to ``True``.
-
-    Args:
-        state: Current ``RAGState`` with ``question`` and ``retrieved_docs``.
-        llm_client: Configured ``google.generativeai.GenerativeModel`` instance.
-        langfuse_client: Optional Langfuse client for child generation tracing.
-
-    Returns:
-        Dict with keys ``is_relevant`` (bool), ``relevant_docs``
-        (list of relevant ``DocumentChunk``), and ``token_usage`` (dict).
+    Reduces LLM API calls per query from N (one per chunk) to 1, preventing
+    rate-limit exhaustion and cutting grading latency.
     """
     node_log = log.bind(node="grade_relevance", question=state["question"])
-    node_log.info("node_start", num_docs=len(state["retrieved_docs"]))
+    docs = state["retrieved_docs"]
+    node_log.info("node_start", num_docs=len(docs))
 
     token_usage = dict(state.get("token_usage") or {})
 
-    if not state["retrieved_docs"]:
+    if not docs:
         node_log.warning("no_retrieved_docs")
         return {"is_relevant": False, "relevant_docs": [], "token_usage": token_usage}
 
+    excerpts = "\n\n".join(
+        f"[{i}] ({chunk.doc_title}): {chunk.content}"
+        for i, chunk in enumerate(docs)
+    )
+    prompt = (
+        "You are a document relevance grader.\n"
+        f"Query: {state['question']}\n\n"
+        f"Candidate excerpts:\n{excerpts}\n\n"
+        'Reply ONLY with JSON: {"grades": [{"index": 0, "relevant": true/false, "score": 0.0-1.0}, ...]}'
+    )
+
     scores: list[float] = []
     relevant_docs: list[DocumentChunk] = []
+    usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
-    results = await asyncio.gather(
-        *[
-            _grade_single_chunk(chunk, state["question"], llm_client, node_log, langfuse_client)
-            for chunk in state["retrieved_docs"]
-        ],
-        return_exceptions=False,
-    )
-    for chunk, score, is_relevant_chunk, chunk_usage in results:
-        scores.append(score)
-        if is_relevant_chunk:
-            relevant_docs.append(chunk)
-        token_usage["prompt_tokens"] = token_usage.get("prompt_tokens", 0) + chunk_usage["prompt_tokens"]
-        token_usage["completion_tokens"] = token_usage.get("completion_tokens", 0) + chunk_usage["completion_tokens"]
-        token_usage["total_tokens"] = token_usage.get("total_tokens", 0) + chunk_usage["total_tokens"]
+    try:
+        if langfuse_client and hasattr(langfuse_client, "start_as_current_observation"):
+            try:
+                with langfuse_client.start_as_current_observation(
+                    name="grade_relevance_batch",
+                    as_type="generation",
+                    model=settings.GEMINI_MODEL,
+                    input=prompt,
+                ) as gen_span:
+                    raw, usage = await _gemini_generate_with_usage(llm_client, prompt)
+                    gen_span.update(
+                        output=raw,
+                        usage={
+                            "input": usage["prompt_tokens"],
+                            "output": usage["completion_tokens"],
+                            "total": usage["total_tokens"],
+                        },
+                        model=settings.GEMINI_MODEL,
+                    )
+            except Exception:
+                raw, usage = await _gemini_generate_with_usage(llm_client, prompt)
+        else:
+            raw, usage = await _gemini_generate_with_usage(llm_client, prompt)
+
+        match = re.search(r"\{.*\}", raw, re.DOTALL)
+        if not match:
+            raise ValueError(f"No JSON object found in batch grade response: {raw!r}")
+        parsed = json.loads(match.group())
+        grades_by_idx = {
+            int(g["index"]): g
+            for g in parsed.get("grades", [])
+            if isinstance(g, dict) and "index" in g
+        }
+        for i, chunk in enumerate(docs):
+            g = grades_by_idx.get(i, {})
+            score = float(g.get("score", 0.0))
+            is_rel_chunk = bool(g.get("relevant", False))
+            scores.append(score)
+            if is_rel_chunk:
+                relevant_docs.append(chunk)
+    except Exception as exc:
+        node_log.warning("batch_relevance_grade_failed", error=str(exc))
+        scores = [0.0] * len(docs)
+        relevant_docs = []
+
+    token_usage["prompt_tokens"] = token_usage.get("prompt_tokens", 0) + usage["prompt_tokens"]
+    token_usage["completion_tokens"] = token_usage.get("completion_tokens", 0) + usage["completion_tokens"]
+    token_usage["total_tokens"] = token_usage.get("total_tokens", 0) + usage["total_tokens"]
 
     avg_score = sum(scores) / len(scores) if scores else 0.0
     max_score = max(scores, default=0.0)
@@ -394,9 +427,13 @@ async def grade_relevance_node(
 
 _SYSTEM_PROMPT = (
     "You are a helpful enterprise knowledge assistant.\n"
-    "Use ONLY the provided context to answer clearly, accurately, and concisely.\n"
-    "Write in clean, natural prose using standard paragraphs or bullet points.\n"
-    "Do NOT insert repetitive bracketed citations into every sentence. Mention the source document naturally.\n"
+    "Use ONLY the provided context to answer accurately, concisely, and in plain, accessible language.\n"
+    "Do NOT copy-paste dense jargon or long verbatim passages from the document; synthesize and explain concepts simply so anyone can understand them (briefly clarify technical terms if needed).\n"
+    "Structure every answer for fast reading:\n"
+    "- Start with a direct 1-2 sentence summary answering the question.\n"
+    "- Follow with concise bullet points using **bold lead-ins** (e.g., `- **Topic:** clear explanation`) or numbered steps where appropriate.\n"
+    "- Keep paragraphs short and to the point—avoid filler or repetition.\n"
+    "Do NOT insert repetitive bracketed citations into sentences. Mention the source naturally only if helpful.\n"
     "Avoid raw LaTeX markup or backslashed formatting for ordinary text and numbers.\n"
     "If context is insufficient, say 'I don\\'t have sufficient documentation to answer this.'"
 )

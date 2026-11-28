@@ -2,16 +2,16 @@ name: CI
 
 on:
   push:
-    branches: [ "main" ]
+    branches: ["main"]
   pull_request:
-    branches: [ "main" ]
+    branches: ["main"]
 
 env:
   ACTIONS_RUNNER_FORCE_NODE24: "true"
 
 jobs:
   test:
-    name: Lint & Unit Tests
+    name: Lint, Coverage & Hermetic Evals
     runs-on: ubuntu-latest
 
     steps:
@@ -28,13 +28,11 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install pytest pytest-asyncio pytest-cov ruff
 
       - name: Run Ruff Linting
-        run: |
-          ruff check backend/
+        run: ruff check backend/
 
-      - name: Run Unit Tests
+      - name: Run Unit Tests & Coverage Gate
         env:
           PYTHONPATH: .
           GOOGLE_SERVICE_ACCOUNT_JSON: /tmp/fake_service_account.json
@@ -44,5 +42,16 @@ jobs:
           COHERE_API_KEY: test_cohere_key
           LANGFUSE_SECRET_KEY: test_lf_secret
           LANGFUSE_PUBLIC_KEY: test_lf_public
-        run: |
-          pytest backend/tests/ -v --tb=short
+        run: pytest backend/tests/ --cov=backend --cov-report=term-missing -v --tb=short
+
+      - name: Validate Eval Pipeline (Dry Run)
+        env:
+          PYTHONPATH: .
+          GOOGLE_SERVICE_ACCOUNT_JSON: /tmp/fake_service_account.json
+          GOOGLE_DRIVE_FOLDER_ID: test_drive_folder
+          GEMINI_API_KEY: test_gemini_key
+          DATABASE_URL: postgresql://test:test@localhost:5432/testdb
+          COHERE_API_KEY: test_cohere_key
+          LANGFUSE_SECRET_KEY: test_lf_secret
+          LANGFUSE_PUBLIC_KEY: test_lf_public
+        run: python backend/evals/run_benchmarks.py --dry-run
