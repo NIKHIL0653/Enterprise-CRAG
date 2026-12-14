@@ -62,6 +62,14 @@
     /* Cursor blink */
     .cursor-blink::after { content: '|'; animation: blink 1s step-end infinite; color: #111111; margin-left: 2px; }
 
+    /* Thinking / Retrieving indicator */
+    .thinking-indicator { display: inline-flex; align-items: center; gap: 8px; color: #666666; font-size: 0.84rem; }
+    .thinking-dots { display: inline-flex; gap: 4px; align-items: center; }
+    .thinking-dots span { width: 5px; height: 5px; border-radius: 9999px; background: #111111; animation: pulseDot 1.2s ease-in-out infinite; }
+    .thinking-dots span:nth-child(2) { animation-delay: 0.2s; }
+    .thinking-dots span:nth-child(3) { animation-delay: 0.4s; }
+    @keyframes pulseDot { 0%, 80%, 100% { opacity: 0.2; transform: scale(0.85); } 40% { opacity: 1; transform: scale(1); } }
+
     /* Citation card */
     .citation-card { transition: border-color 0.15s, background 0.15s; }
     .citation-card:hover { border-color: #111111; background: #fafafa; }
@@ -345,6 +353,12 @@
     function renderEvals(data) {
       const container = document.getElementById('evalsContent');
       const dlBtn = document.getElementById('downloadReportBtn');
+      const runBtn = document.getElementById('runEvalBtn');
+      if (runBtn && data.live_evals_enabled === false) {
+        runBtn.classList.add('hidden');
+      } else if (runBtn) {
+        runBtn.classList.remove('hidden');
+      }
       container.innerHTML = '';
 
       if (!data.has_results) {
@@ -387,7 +401,7 @@
       const metaLine = document.createElement('div');
       metaLine.className = 'flex items-center justify-between text-[11px] font-mono text-[#666666]';
       metaLine.innerHTML = `
-        <span>Last evaluated: ${ts} · Judge: ${data.judge_mode || 'llm'} · ${data.num_samples} samples</span>
+        <span>Internal / CI Scorecard · Last evaluated: ${ts} · Judge: ${data.judge_mode || 'llm'} · ${data.num_samples} samples</span>
         <span class="px-2 py-0.5 rounded ${data.passed ? 'bg-black text-white' : 'border border-[#eaeaea] bg-[#fafafa] text-[#111111]'} font-semibold">
           ${data.passed ? 'OVERALL PASS' : 'OVERALL FAIL'}
         </span>`;
@@ -459,6 +473,7 @@
             <span>Faithfulness: ${(r.faithfulness * 100).toFixed(0)}%</span>
             <span>Relevance: ${(r.answer_relevance * 100).toFixed(0)}%</span>
             <span>Accuracy: ${((r.answer_correctness || 0) * 100).toFixed(0)}%</span>
+            <span>Context Hit: ${((r.context_hit || 0) * 100).toFixed(0)}%</span>
             <span>Cited: ${cited}</span>
           </div>
           ${r.reasoning ? `<div class="text-[11px] text-[#666666] italic">Judge: ${r.reasoning}</div>` : ''}
@@ -747,10 +762,27 @@
 
       const asBubble = addMessage('assistant', '');
       const contentEl = asBubble._contentEl;
-      contentEl.classList.add('cursor-blink');
+
+      const thinkingSteps = [
+        'Retrieving relevant documents...',
+        'Grading document relevance...',
+        'Verifying & generating answer...',
+      ];
+      let stepIdx = 0;
+      contentEl.innerHTML = `
+        <div class="thinking-indicator">
+          <span class="thinking-dots"><span></span><span></span><span></span></span>
+          <span class="thinking-label font-mono text-xs">${thinkingSteps[0]}</span>
+        </div>`;
+      const thinkingTimer = setInterval(() => {
+        stepIdx = Math.min(stepIdx + 1, thinkingSteps.length - 1);
+        const lbl = contentEl.querySelector('.thinking-label');
+        if (lbl) lbl.textContent = thinkingSteps[stepIdx];
+      }, 1800);
 
       let fullAnswer = '';
       let metaPayload = null;
+      let startedStreaming = false;
 
       try {
         const res = await fetch('/api/v1/query/', {
@@ -765,6 +797,7 @@
         });
 
         if (!res.ok) {
+          clearInterval(thinkingTimer);
           const err = await res.json().catch(() => ({}));
           contentEl.classList.remove('cursor-blink');
           contentEl.innerHTML = `<span class="text-[#666666]">${err.detail || err.error || 'Request failed.'}</span>`;
@@ -794,6 +827,11 @@
               }
             } catch (_) {}
 
+            if (!startedStreaming) {
+              startedStreaming = true;
+              clearInterval(thinkingTimer);
+              contentEl.classList.add('cursor-blink');
+            }
             fullAnswer += data.replace(/\\n/g, '\n') + ' ';
             contentEl.innerHTML = marked.parse(fullAnswer.trim());
             chatContainer.scrollTop = chatContainer.scrollHeight;
@@ -801,8 +839,10 @@
         }
 
       } catch (err) {
+        clearInterval(thinkingTimer);
         contentEl.innerHTML = `<span class="text-[#666666]">Connection error: ${err.message}</span>`;
       } finally {
+        clearInterval(thinkingTimer);
         contentEl.classList.remove('cursor-blink');
         sendBtn.disabled = false;
 

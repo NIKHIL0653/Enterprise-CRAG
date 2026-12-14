@@ -157,7 +157,7 @@ Dense retrieval returns top-15 candidate chunks. A bi-encoder matches queries to
 
 ### 5. Corrective RAG (CRAG) with LangGraph
 Instead of blind retrieval-to-generation, the agent follows a self-correcting state machine:
-- **Parallel Relevance Grading**: Evaluates candidate chunks concurrently using `asyncio.gather`, reducing grading latency from ~8 seconds to ~2 seconds.
+- **Batched Relevance Grading & Multi-Provider Failover**: Evaluates all candidate chunks in a single batched Gemini call (reducing API calls by 80%), with automatic failover to a lightweight Gemini fallback (`gemini-2.0-flash-lite`) and **NVIDIA NIM** (`nvidia/nemotron-3.5-lightning-30b-a3b`).
 - **Adaptive Fallback**: If retrieved documents fail the relevance threshold, the pipeline automatically routes to a safe fallback rather than hallucinating an answer.
 - **Automated Faithfulness Verifier**: A dedicated post-generation guardrail verifies that every factual claim in the generated answer is directly grounded in the source text before releasing it to the user.
 
@@ -193,7 +193,7 @@ Every query execution creates a distributed trace in Langfuse capturing:
 - **Golden Ground-Truth Benchmark (`golden_dataset.jsonl`)**: Multi-domain evaluation set spanning corporate policies, engineering standards, security protocols, and out-of-domain safe fallback defenses (*"What is the capital of Mars?"*).
 - **Automated Metric Suite (`run_benchmarks.py`)**: Computes **Faithfulness** ($\ge 80\%$) and **Answer Relevance** ($\ge 75\%$), pushes scores to **Langfuse**, and gates builds on regression.
 - **Nightly CI/CD Runner (`.github/workflows/evals-nightly.yml`)**: Automated nightly workflow with PostgreSQL 16 + `pgvector` and Redis service containers.
-- **Interactive UI Dashboard**: Embedded "Benchmark Evaluations" tab in Streamlit displaying real-time metric scoreboards, latency tracking, and query drill-downs.
+- **Interactive UI Dashboard & CI Gating**: Embedded "Benchmark Evaluations" tab in the Web UI (`frontend/index.html`) displaying real-time metric scoreboards, full-context LLM-as-a-Judge scoring, latency tracking, and query drill-downs—gated via `ENABLE_LIVE_EVALS_UI` for production safety.
 
 ### 11. Zero-Dependency Embedded Local Store & Universal Two-Tier Caching
 - **Dual-Store Polyglot Abstraction**: The backend runs against **PostgreSQL 16 (`pgvector`)** in Docker/production and automatically falls back to an **Embedded Vector Store (SQLite FTS5 + NumPy)** on local machines without Docker.
@@ -227,7 +227,7 @@ Every query execution creates a distributed trace in Langfuse capturing:
 | **Backend API** | FastAPI + Uvicorn | Async ASGI server, Server-Sent Events (SSE) streaming |
 | **Database Client** | `asyncpg` / `sqlite3` | Native asynchronous pool + embedded thread-safe store |
 | **Observability** | Langfuse | Full tracing of spans, latency, token usage, and evals |
-| **Frontend UI** | Streamlit | Pure Python, light theme, real-time SSE stream consumption |
+| **Frontend UI** | HTML/JS + Tailwind (`frontend/index.html`) | Minimal single-file UI with thinking/retrieving indicator and real-time SSE streaming |
 
 ---
 

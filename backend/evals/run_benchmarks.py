@@ -384,10 +384,13 @@ async def evaluate_single_query_http(
         latency = (time.monotonic() - start) * 1000
         citations = metadata.get("citations", [])
 
+        full_contexts = metadata.get("contexts") or [
+            c.get("excerpt", "") for c in citations if c.get("excerpt")
+        ]
         return {
             "question": sample["question"],
             "answer": answer,
-            "contexts": [c.get("excerpt", "") for c in citations if c.get("excerpt")],
+            "contexts": full_contexts,
             "cited_titles": [c.get("doc_title", "") for c in citations if c.get("doc_title")],
             "expected_doc_title": sample.get("doc_title", ""),
             "ground_truth": sample["ground_truth"],
@@ -435,11 +438,20 @@ async def evaluate_single_query_graph(
             c.model_dump() if hasattr(c, "model_dump") else c
             for c in raw_citations
         ]
+        raw_docs = state.get("relevant_docs") or state.get("retrieved_docs") or []
+        full_contexts = [
+            d.content if hasattr(d, "content") else d.get("content", "")
+            for d in raw_docs
+            if (getattr(d, "content", None) or (isinstance(d, dict) and d.get("content")))
+        ]
+        if not full_contexts:
+            full_contexts = [c.get("excerpt", "") for c in citations if c.get("excerpt")]
+
         token_usage = state.get("token_usage") or {}
         return {
             "question": sample["question"],
             "answer": (state.get("answer") or "").strip(),
-            "contexts": [c.get("excerpt", "") for c in citations if c.get("excerpt")],
+            "contexts": full_contexts,
             "cited_titles": [c.get("doc_title", "") for c in citations if c.get("doc_title")],
             "expected_doc_title": sample.get("doc_title", ""),
             "ground_truth": sample["ground_truth"],
@@ -610,7 +622,10 @@ async def run_evaluation(
             result.get("cited_titles", []),
             category=cat,
         )
-        passed_item = faith >= 0.75 and rel >= 0.70
+        if cat == "negative_fallback":
+            passed_item = faith >= 0.75 and corr >= 0.75
+        else:
+            passed_item = faith >= 0.75 and rel >= 0.70 and corr >= 0.70
 
         return {
             **result,

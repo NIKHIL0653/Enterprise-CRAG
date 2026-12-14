@@ -70,6 +70,7 @@ class Settings(BaseSettings):
     APP_VERSION: str = "1.0.0"
     DEBUG: bool = False
     LOG_LEVEL: str = "INFO"
+    ENABLE_LIVE_EVALS_UI: bool = True
 
     # ------------------------------------------------------------------ #
     # Google                                                                #
@@ -88,8 +89,14 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------------ #
     GEMINI_API_KEY: str = Field(..., description="Google Gemini API key.")
     GEMINI_MODEL: str = "gemini-2.0-flash"
+    GEMINI_FALLBACK_MODEL: str = "gemini-2.0-flash-lite"
     GEMINI_EMBEDDING_MODEL: str = "models/text-embedding-004"
     EMBEDDING_DIMENSION: int = 768
+
+    # NVIDIA NIM Failover (OpenAI-compatible fast lightweight model)
+    NVIDIA_API_KEY: str = ""
+    NVIDIA_BASE_URL: str = "https://integrate.api.nvidia.com/v1"
+    NVIDIA_FAST_MODEL: str = "nvidia/nemotron-3.5-lightning-30b-a3b"
 
     # ------------------------------------------------------------------ #
     # Database                                                              #

@@ -18,6 +18,7 @@ import json
 import re
 from typing import TYPE_CHECKING, Any
 
+import httpx
 import structlog
 
 from backend.core.config import get_settings
@@ -59,39 +60,103 @@ def _extract_json(text: str) -> dict[str, Any]:
     return json.loads(match.group())
 
 
+async def _nvidia_nim_generate_with_usage(prompt: str) -> tuple[str, dict[str, int]]:
+    """Call NVIDIA NIM OpenAI-compatible chat completions as a fast failover."""
+    api_key = settings.NVIDIA_API_KEY.strip()
+    if not api_key:
+        raise RuntimeError("NVIDIA_API_KEY is not configured.")
+
+    url = f"{settings.NVIDIA_BASE_URL.rstrip('/')}/chat/completions"
+    payload = {
+        "model": settings.NVIDIA_FAST_MODEL,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.1,
+        "max_tokens": 1024,
+    }
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        resp = await client.post(url, json=payload, headers=headers)
+        resp.raise_for_status()
+        data = resp.json()
+
+    text = (data["choices"][0]["message"]["content"] or "").strip()
+    raw_usage = data.get("usage") or {}
+    prompt_tok = int(raw_usage.get("prompt_tokens") or max(1, len(prompt.split())))
+    comp_tok = int(raw_usage.get("completion_tokens") or max(1, len(text.split())))
+    usage = {
+        "prompt_tokens": prompt_tok,
+        "completion_tokens": comp_tok,
+        "total_tokens": int(raw_usage.get("total_tokens") or (prompt_tok + comp_tok)),
+    }
+    return text, usage
+
+
+def _extract_gemini_usage(response: Any, prompt: str, text: str) -> dict[str, int]:
+    metadata = getattr(response, "usage_metadata", None)
+    if metadata:
+        p = getattr(metadata, "prompt_token_count", 0) or 0
+        c = getattr(metadata, "candidates_token_count", 0) or 0
+        t = getattr(metadata, "total_token_count", 0) or (p + c)
+        return {"prompt_tokens": p, "completion_tokens": c, "total_tokens": t}
+    p_est = max(1, len(prompt.split()))
+    c_est = max(1, len(text.split()))
+    return {"prompt_tokens": p_est, "completion_tokens": c_est, "total_tokens": p_est + c_est}
+
+
 async def _gemini_generate_with_usage(
     llm_client: Any,
     prompt: str,
 ) -> tuple[str, dict[str, int]]:
-    """Call the Gemini generate API with 429 backoff and return text + token counts."""
-    usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-    max_attempts = 4
+    """Call primary Gemini model with bounded retry, falling back to lightweight Gemini & NVIDIA NIM."""
+    last_exc: Exception | None = None
+    max_attempts = 2
     for attempt in range(max_attempts):
         try:
-            response = await llm_client.generate_content_async(prompt)
+            response = await asyncio.wait_for(llm_client.generate_content_async(prompt), timeout=15.0)
             text = response.text.strip()
-            metadata = getattr(response, "usage_metadata", None)
-            if metadata:
-                usage["prompt_tokens"] = getattr(metadata, "prompt_token_count", 0) or 0
-                usage["completion_tokens"] = getattr(metadata, "candidates_token_count", 0) or 0
-                usage["total_tokens"] = getattr(metadata, "total_token_count", 0) or 0
-            else:
-                prompt_est = max(1, len(prompt.split()))
-                comp_est = max(1, len(text.split()))
-                usage["prompt_tokens"] = prompt_est
-                usage["completion_tokens"] = comp_est
-                usage["total_tokens"] = prompt_est + comp_est
-            return text, usage
+            return text, _extract_gemini_usage(response, prompt, text)
         except Exception as exc:
+            last_exc = exc
             err_str = str(exc).lower()
             is_rate_limit = "429" in err_str or "quota" in err_str or "resourceexhausted" in err_str
             if is_rate_limit and attempt < max_attempts - 1:
-                delay = 2 ** (attempt + 1)
+                delay = attempt + 1
                 log.warning("gemini_rate_limited_retrying", attempt=attempt + 1, delay_s=delay)
                 await asyncio.sleep(delay)
                 continue
-            raise RuntimeError(f"Gemini generation failed: {exc}") from exc
-    raise RuntimeError("Gemini generation failed after retries.")
+            break
+
+    log.warning("gemini_primary_failed_trying_fallback", error=str(last_exc))
+
+    # Fallback 1: Lightweight Gemini model
+    fallback_model = settings.GEMINI_FALLBACK_MODEL.strip()
+    if fallback_model and fallback_model != settings.GEMINI_MODEL:
+        try:
+            import google.generativeai as genai
+
+            fb_client = genai.GenerativeModel(fallback_model)
+            response = await asyncio.wait_for(fb_client.generate_content_async(prompt), timeout=15.0)
+            text = response.text.strip()
+            log.info("gemini_fallback_succeeded", model=fallback_model)
+            return text, _extract_gemini_usage(response, prompt, text)
+        except Exception as fb_exc:
+            last_exc = fb_exc
+            log.warning("gemini_fallback_failed", model=fallback_model, error=str(fb_exc))
+
+    # Fallback 2: NVIDIA NIM fast lightweight model
+    if settings.NVIDIA_API_KEY.strip():
+        try:
+            text, usage = await _nvidia_nim_generate_with_usage(prompt)
+            log.info("nvidia_nim_failover_succeeded", model=settings.NVIDIA_FAST_MODEL)
+            return text, usage
+        except Exception as nv_exc:
+            last_exc = nv_exc
+            log.warning("nvidia_nim_failover_failed", model=settings.NVIDIA_FAST_MODEL, error=str(nv_exc))
+
+    raise RuntimeError(f"All LLM providers failed: {last_exc}") from last_exc
 
 
 async def _gemini_generate(llm_client: Any, prompt: str) -> str:

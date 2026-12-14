@@ -164,6 +164,10 @@ async def _stream_rag_response(
 
     meta = {
         "citations": citations,
+        "contexts": [
+            d.content for d in (final_state.get("relevant_docs") or [])
+            if getattr(d, "content", None)
+        ],
         "session_id": body.session_id or str(uuid.uuid4()),
         "query_id": str(uuid.uuid4()),
         "is_relevant": final_state.get("is_relevant", True),
