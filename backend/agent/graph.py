@@ -375,6 +375,17 @@ class WorkspaceRAGGraph:
                     },
                     level="DEFAULT",
                 )
+                score_fn = getattr(self._langfuse, "create_score", None) or getattr(self._langfuse, "score", None)
+                if score_fn and real_trace_id:
+                    rel_val = 1.0 if final_state.get("is_relevant") else 0.0
+                    faith_val = float(
+                        final_state.get("faithfulness_score", 1.0 if final_state.get("is_faithful") else 0.0)
+                    )
+                    for name, val in (("online_relevance", rel_val), ("online_faithfulness", faith_val)):
+                        try:
+                            score_fn(trace_id=real_trace_id, name=name, value=val)
+                        except Exception as exc:
+                            run_log.warning("online_score_failed", metric=name, error=str(exc))
                 self._langfuse.flush()
         except AttributeError:
             # Fallback if an older SDK instance is used

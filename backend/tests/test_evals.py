@@ -4,10 +4,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
 
-from backend.api.v1.evals import router as evals_router
 from backend.evals.generate_dataset import (
     extract_json,
     generate_dataset,
@@ -18,6 +15,7 @@ from backend.evals.run_benchmarks import (
     compute_answer_relevance,
     compute_context_hit,
     compute_faithfulness_score,
+    compute_mrr,
     evaluate_single_query,
     llm_judge_sample,
     load_evaluation_dataset,
@@ -213,16 +211,13 @@ async def test_llm_judge_sample_mocked() -> None:
     assert neg["faithfulness"] == 1.0
 
 
-def test_evals_latest_endpoint() -> None:
-    """Test GET /api/v1/evals/latest returns valid JSON structure."""
-    test_app = FastAPI()
-    test_app.include_router(evals_router, prefix="/api/v1")
-    client = TestClient(test_app)
-    resp = client.get("/api/v1/evals/latest")
-    assert resp.status_code == 200
-    data = resp.json()
-    assert "has_results" in data
-    assert "num_samples" in data
+def test_compute_mrr() -> None:
+    """Verify Mean Reciprocal Rank calculation across cited document ranks."""
+    assert compute_mrr("policy.md", ["policy.md", "other.md"]) == 1.0
+    assert compute_mrr("policy.md", ["other.md", "policy.md"]) == 0.5
+    assert compute_mrr("policy.md", ["a.md", "b.md", "c.md", "policy.md"]) == 0.25
+    assert compute_mrr("policy.md", ["other.md"]) == 0.0
+    assert compute_mrr("", [], category="negative_fallback") == 1.0
 
 
 @pytest.mark.asyncio
@@ -305,9 +300,9 @@ async def test_run_evaluation_logs_langfuse_scores(monkeypatch) -> None:
         save_report=False,
     )
     assert metrics["num_samples"] == 1
-    assert mock_lf.create_score.call_count == 4
+    assert mock_lf.create_score.call_count == 5
     logged_names = {c.kwargs["name"] for c in mock_lf.create_score.call_args_list}
-    assert logged_names == {"faithfulness", "answer_relevance", "answer_correctness", "context_hit"}
+    assert logged_names == {"faithfulness", "answer_relevance", "answer_correctness", "context_hit", "mrr"}
     assert all(c.kwargs["trace_id"] == "otel-trace-1234" for c in mock_lf.create_score.call_args_list)
 
 

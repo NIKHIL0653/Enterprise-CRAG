@@ -261,6 +261,18 @@ def compute_context_hit(expected_doc_title: str, cited_titles: list[str], catego
     return 0.0
 
 
+def compute_mrr(expected_doc_title: str, cited_titles: list[str], category: str = "") -> float:
+    """Compute Mean Reciprocal Rank (1 / rank) of the expected document in cited titles."""
+    if category == "negative_fallback" or not expected_doc_title:
+        return 1.0
+    expected_norm = expected_doc_title.strip().lower()
+    for rank, title in enumerate(cited_titles, start=1):
+        t_norm = title.strip().lower()
+        if expected_norm in t_norm or t_norm in expected_norm:
+            return round(1.0 / rank, 4)
+    return 0.0
+
+
 def _extract_judge_json(text: str) -> dict[str, Any]:
     """Extract JSON object from judge LLM response."""
     match = re.search(r"\{.*\}", text, re.DOTALL)
@@ -534,10 +546,13 @@ def format_markdown_scorecard(metrics: dict[str, Any]) -> str:
         lines.append(f"| **Answer Correctness** | `{metrics['answer_correctness']:.4f}` | `—` | **INFO** |")
     if "context_hit_rate" in metrics:
         lines.append(f"| **Context Hit Rate** | `{metrics['context_hit_rate']:.4f}` | `—` | **INFO** |")
+    if "mrr" in metrics:
+        lines.append(f"| **Retrieval MRR** | `{metrics['mrr']:.4f}` | `—` | **INFO** |")
 
     lines.extend([
         "",
         "### Operational Telemetry",
+        f"- **Experiment Run:** `{metrics.get('run_name', 'ad-hoc')}`",
         f"- **Average Query Latency:** `{metrics.get('avg_latency_ms', 0):.1f} ms`",
         f"- **Total Tokens Consumed:** `{metrics.get('total_tokens', 0)}`",
         f"- **Total Estimated Spend:** `${metrics.get('total_cost_usd', 0.0):.6f} USD`",
@@ -561,10 +576,13 @@ async def run_evaluation(
     user_email: str | None = None,
     judge_mode: str = "llm",
     save_report: bool = True,
+    run_name: str | None = None,
 ) -> dict[str, Any]:
     """Run the evaluation suite and optionally persist latest_results.json."""
     active_dataset = dataset if dataset is not None else load_evaluation_dataset(dataset_path)
-    log.info("eval_suite_start", dataset_size=len(active_dataset), dry_run=dry_run, judge_mode=judge_mode)
+    sha = os.getenv("GITHUB_SHA", "").strip()
+    effective_run_name = run_name or (f"ci-{sha[:7]}" if sha else f"local-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}")
+    log.info("eval_suite_start", dataset_size=len(active_dataset), dry_run=dry_run, judge_mode=judge_mode, run_name=effective_run_name)
 
     langfuse = Langfuse(
         secret_key=settings.LANGFUSE_SECRET_KEY,
@@ -622,6 +640,11 @@ async def run_evaluation(
             result.get("cited_titles", []),
             category=cat,
         )
+        mrr = compute_mrr(
+            result.get("expected_doc_title", ""),
+            result.get("cited_titles", []),
+            category=cat,
+        )
         if cat == "negative_fallback":
             passed_item = faith >= 0.75 and corr >= 0.75
         else:
@@ -633,6 +656,7 @@ async def run_evaluation(
             "answer_relevance": rel,
             "answer_correctness": corr,
             "context_hit": ctx_hit,
+            "mrr": mrr,
             "reasoning": reasoning,
             "passed": passed_item,
         }
@@ -649,13 +673,13 @@ async def run_evaluation(
             for result in results:
                 trace_id = result.get("trace_id")
                 if trace_id:
-                    for metric_name in ("faithfulness", "answer_relevance", "answer_correctness", "context_hit"):
+                    for metric_name in ("faithfulness", "answer_relevance", "answer_correctness", "context_hit", "mrr"):
                         try:
                             score_fn(
                                 trace_id=trace_id,
                                 name=metric_name,
                                 value=result[metric_name],
-                                comment=f"Eval: {result['question'][:50]}",
+                                comment=f"Eval [{effective_run_name}]: {result['question'][:50]}",
                             )
                         except Exception as exc:
                             log.warning("langfuse_score_failed", metric=metric_name, error=str(exc))
@@ -665,6 +689,7 @@ async def run_evaluation(
     avg_relevance = sum(r["answer_relevance"] for r in results) / n if n else 0.0
     avg_correctness = sum(r["answer_correctness"] for r in results) / n if n else 0.0
     avg_ctx_hit = sum(r["context_hit"] for r in results) / n if n else 0.0
+    avg_mrr = sum(r["mrr"] for r in results) / n if n else 0.0
     avg_latency = sum(r.get("latency_ms", 0) for r in results) / n if n else 0.0
     total_tokens = sum(r.get("total_tokens", 0) for r in results)
     total_cost = sum(r.get("cost_usd", 0.0) for r in results)
@@ -673,12 +698,14 @@ async def run_evaluation(
     neg_passed = sum(1 for r in neg_items if r["passed"])
 
     metrics: dict[str, Any] = {
+        "run_name": effective_run_name,
         "evaluated_at": datetime.now(timezone.utc).isoformat(),
         "judge_mode": "llm" if llm_client is not None else "heuristic",
         "faithfulness": round(avg_faithfulness, 4),
         "answer_relevance": round(avg_relevance, 4),
         "answer_correctness": round(avg_correctness, 4),
         "context_hit_rate": round(avg_ctx_hit, 4),
+        "mrr": round(avg_mrr, 4),
         "guardrail_passed": neg_passed,
         "guardrail_total": len(neg_items),
         "avg_latency_ms": round(avg_latency, 1),
@@ -846,6 +873,12 @@ def main() -> None:
         default=None,
         help="Path to write Markdown scorecard output.",
     )
+    parser.add_argument(
+        "--run-name",
+        type=str,
+        default=None,
+        help="Optional experiment run name (defaults to ci-<sha> or local-<timestamp>).",
+    )
     args = parser.parse_args()
 
     async def _run() -> dict[str, Any]:
@@ -859,6 +892,7 @@ def main() -> None:
             output_markdown=args.output_markdown,
             rag_graph=rag_graph,
             judge_mode=args.judge,
+            run_name=args.run_name,
         )
 
     metrics = asyncio.run(_run())
