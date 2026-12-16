@@ -378,7 +378,7 @@ class PostgresVectorStore:
             "answer": row["answer"],
             "citations": json.loads(row["citations"]) if isinstance(row["citations"], str) else row["citations"],
             "tokens_used": row["tokens_used"],
-            "created_at": row["created_at"],
+            "created_at": row["created_at"] if "created_at" in row else None,
         }
 
     async def semantic_cache_lookup(
@@ -401,7 +401,7 @@ class PostgresVectorStore:
             "citations": json.loads(row["citations"]) if isinstance(row["citations"], str) else row["citations"],
             "tokens_used": row["tokens_used"],
             "distance": round(float(row["distance"]), 4),
-            "created_at": row["created_at"],
+            "created_at": row["created_at"] if "created_at" in row else None,
         }
 
     async def store_cache(
