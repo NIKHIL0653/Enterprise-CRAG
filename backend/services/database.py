@@ -438,6 +438,8 @@ class PostgresVectorStore:
 
 def as_store(pool_or_store: Any) -> Any:
     """Return a unified store adapter if given a raw asyncpg pool (e.g. in tests)."""
-    if hasattr(pool_or_store, "dense_search"):
+    from backend.services.embedded_store import EmbeddedVectorStore
+
+    if isinstance(pool_or_store, (PostgresVectorStore, EmbeddedVectorStore)):
         return pool_or_store
     return PostgresVectorStore(pool_or_store)

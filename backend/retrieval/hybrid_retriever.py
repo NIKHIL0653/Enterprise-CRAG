@@ -311,7 +311,10 @@ class HybridRetriever:
             raise RetrievalError(f"Query embedding failed: {exc}") from exc
 
         # 2. Run both searches in parallel
-        if hasattr(self._pool, "dense_search") and hasattr(self._pool, "sparse_search"):
+        from backend.services.database import PostgresVectorStore
+        from backend.services.embedded_store import EmbeddedVectorStore
+
+        if isinstance(self._pool, (PostgresVectorStore, EmbeddedVectorStore)):
             dense_task = self._pool.dense_search(vector, top_k=top_k, user_email=user_email, doc_ids=doc_ids, filters=filters)
             sparse_task = self._pool.sparse_search(query, top_k=top_k, user_email=user_email, doc_ids=doc_ids, filters=filters)
             dense_results, sparse_results = await asyncio.gather(
