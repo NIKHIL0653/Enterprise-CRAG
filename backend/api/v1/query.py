@@ -10,10 +10,11 @@ final metadata SSE frame.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import time
 import uuid
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
 
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
@@ -85,10 +86,8 @@ async def _stream_rag_response(
         cached = await cache_manager.lookup(body.question, str(body.user_email))
         if cached:
             cached_answer: str = cached["answer"]
-            words = cached_answer.replace("\n", "\\n").split(" ")
-            for word in words:
+            for word in cached_answer.replace("\n", "\\n").split(" "):
                 yield _sse_event(word)
-                await asyncio.sleep(0.005)
 
             yield _sse_event("[DONE]")
 
@@ -111,25 +110,61 @@ async def _stream_rag_response(
             return  # early exit — no pipeline invocation needed
 
     # ------------------------------------------------------------------
-    # Full RAG pipeline — timed execution.
+    # Full RAG pipeline — timed execution with live stage events.
     # ------------------------------------------------------------------
     t0 = time.monotonic()
-    final_state = await graph.run(
-        question=body.question,
-        user_email=str(body.user_email),
-        session_id=body.session_id or str(uuid.uuid4()),
-        history=body.history,
-        doc_ids=body.doc_ids,
-    )
+    stage_labels = {
+        "intent_route": "Analyzing query...",
+        "retrieve": "Grading document relevance...",
+        "grade_relevance": "Generating answer...",
+        "rewrite": "Rewriting query for better recall...",
+        "generate": "Verifying faithfulness...",
+        "verify_faithfulness": "Finalizing response...",
+    }
+    supports_stage = "on_stage" in inspect.signature(graph.run).parameters
+    if supports_stage:
+        stage_queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+        async def _on_stage(node_name: str) -> None:
+            label = stage_labels.get(node_name)
+            if label:
+                await stage_queue.put(label)
+
+        async def _run_task() -> Any:
+            try:
+                return await graph.run(
+                    question=body.question,
+                    user_email=str(body.user_email),
+                    session_id=body.session_id or str(uuid.uuid4()),
+                    history=body.history,
+                    doc_ids=body.doc_ids,
+                    on_stage=_on_stage,
+                )
+            finally:
+                await stage_queue.put(None)
+
+        task = asyncio.create_task(_run_task())
+        while True:
+            label = await stage_queue.get()
+            if label is None:
+                break
+            yield _sse_event(json.dumps({"status": label}))
+        final_state = await task
+    else:
+        final_state = await graph.run(
+            question=body.question,
+            user_email=str(body.user_email),
+            session_id=body.session_id or str(uuid.uuid4()),
+            history=body.history,
+            doc_ids=body.doc_ids,
+        )
     elapsed_ms = round((time.monotonic() - t0) * 1000)
 
     answer: str = final_state.get("answer") or ""
 
-    # Stream tokens smoothly while preserving newlines across SSE frames.
-    words = answer.replace("\n", "\\n").split(" ")
-    for word in words:
+    # Stream tokens immediately while preserving newlines across SSE frames.
+    for word in answer.replace("\n", "\\n").split(" "):
         yield _sse_event(word)
-        await asyncio.sleep(0.01)
 
     # Always emit [DONE] so clients know streaming has ended.
     yield _sse_event("[DONE]")

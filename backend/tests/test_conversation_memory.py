@@ -265,3 +265,29 @@ async def test_workspace_rag_graph_build_and_run() -> None:
     assert state["token_usage"]["total_tokens"] == 105
 
 
+@pytest.mark.asyncio
+async def test_crag_rewrite_query_node_and_routing() -> None:
+    """Verify rewrite_query_node increments retry_count and _route_relevance caps retries at 1."""
+    from backend.agent.graph import WorkspaceRAGGraph
+    from backend.agent.nodes import rewrite_query_node
+
+    assert WorkspaceRAGGraph._route_relevance({"is_relevant": True, "retry_count": 0}) == "generate"
+    assert WorkspaceRAGGraph._route_relevance({"is_relevant": False, "retry_count": 0}) == "rewrite"
+    assert WorkspaceRAGGraph._route_relevance({"is_relevant": False, "retry_count": 1}) == "fallback"
+
+    mock_llm = MagicMock()
+    mock_resp = MagicMock(
+        text="remote work home office equipment stipend policy",
+        usage_metadata=MagicMock(prompt_token_count=15, candidates_token_count=8, total_token_count=23),
+    )
+    mock_llm.generate_content_async = AsyncMock(return_value=mock_resp)
+
+    out = await rewrite_query_node(
+        state={"question": "wfh gear?", "standalone_question": "wfh gear?", "retry_count": 0},
+        llm_client=mock_llm,
+    )
+    assert out["retry_count"] == 1
+    assert out["standalone_question"] == "remote work home office equipment stipend policy"
+    assert out["token_usage"]["total_tokens"] == 23
+
+

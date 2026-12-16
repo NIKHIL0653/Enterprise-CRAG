@@ -1,11 +1,12 @@
 """Embedded local vector store using SQLite and NumPy.
 
 Provides zero-dependency, local ACID storage with FTS5 BM25 text search and
-vector cosine similarity. Enables WorkspaceRAG to operate fully locally
-without requiring an external PostgreSQL/pgvector instance.
+vector cosine similarity. All blocking SQLite/NumPy operations are offloaded
+to a worker thread via ``asyncio.to_thread``.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 import threading
@@ -41,7 +42,6 @@ class EmbeddedVectorStore:
             user_domain = user_email.split("@")[-1].lower() if "@" in user_email else ""
             if user_domain == allowed_domain.lower():
                 return True
-        # If no explicit restriction was set on chunk, allow access
         return not allowed_emails and not allowed_domain
 
     def __init__(self, db_path: str | Path | None = None) -> None:
@@ -116,18 +116,19 @@ class EmbeddedVectorStore:
                 """
             )
 
-    async def upsert_document(
+    def _sync_upsert_document(
         self,
         doc_id: str,
         title: str,
-        source_url: str = "",
-        mime_type: str = "text/plain",
-        owner_email: str = "local@system",
-        allowed_emails: list[str] | None = None,
-        allowed_domain: str | None = None,
+        source_url: str,
+        mime_type: str,
+        owner_email: str,
+        allowed_emails: list[str] | None,
+        allowed_domain: str | None,
+        last_modified: datetime | None,
     ) -> None:
-        """Upsert document metadata."""
         now = datetime.now(timezone.utc).isoformat()
+        lm_str = last_modified.isoformat() if last_modified else now
         allowed_json = json.dumps(allowed_emails or [])
         with self._lock, self._get_connection() as conn:
             conn.execute(
@@ -141,23 +142,41 @@ class EmbeddedVectorStore:
                     source_url=excluded.source_url,
                     mime_type=excluded.mime_type,
                     allowed_emails=excluded.allowed_emails,
+                    allowed_domain=excluded.allowed_domain,
                     last_modified=excluded.last_modified,
                     synced_at=excluded.synced_at;
                 """,
-                (doc_id, title, source_url, mime_type, owner_email, allowed_json, allowed_domain, now, now),
+                (doc_id, title, source_url, mime_type, owner_email, allowed_json, allowed_domain, lm_str, now),
             )
 
-    async def upsert_chunks(self, chunks: list[DocumentChunk]) -> None:
-        """Upsert chunks into both relational table and FTS5 search index."""
-        if not chunks:
-            return
+    async def upsert_document(
+        self,
+        doc_id: str,
+        title: str,
+        source_url: str = "",
+        mime_type: str = "text/plain",
+        owner_email: str = "local@system",
+        allowed_emails: list[str] | None = None,
+        allowed_domain: str | None = None,
+        last_modified: datetime | None = None,
+    ) -> None:
+        """Upsert document metadata without blocking the event loop."""
+        await asyncio.to_thread(
+            self._sync_upsert_document,
+            doc_id,
+            title,
+            source_url,
+            mime_type,
+            owner_email,
+            allowed_emails,
+            allowed_domain,
+            last_modified,
+        )
 
+    def _sync_upsert_chunks(self, chunks: list[DocumentChunk]) -> None:
         with self._lock, self._get_connection() as conn:
             for c in chunks:
-                emb_blob = None
-                if c.embedding:
-                    emb_blob = np.array(c.embedding, dtype=np.float32).tobytes()
-
+                emb_blob = np.array(c.embedding, dtype=np.float32).tobytes() if c.embedding else None
                 allowed_json = json.dumps(c.allowed_emails or [])
                 now_str = c.updated_at.isoformat() if c.updated_at else datetime.now(timezone.utc).isoformat()
                 created_str = c.created_at.isoformat() if c.created_at else now_str
@@ -177,51 +196,49 @@ class EmbeddedVectorStore:
                         updated_at=excluded.updated_at;
                     """,
                     (
-                        c.chunk_id,
-                        c.doc_id,
-                        c.doc_title,
-                        c.source_url,
-                        c.section_header,
-                        c.content,
-                        c.token_count,
-                        c.chunk_index,
-                        allowed_json,
-                        c.allowed_domain,
-                        emb_blob,
-                        created_str,
-                        now_str,
+                        c.chunk_id, c.doc_id, c.doc_title, c.source_url, c.section_header,
+                        c.content, c.token_count, c.chunk_index, allowed_json, c.allowed_domain,
+                        emb_blob, created_str, now_str,
                     ),
                 )
-
-                # Update FTS5 index (delete old entry first to prevent duplicate search matches)
                 conn.execute("DELETE FROM chunks_fts WHERE chunk_id = ?;", (c.chunk_id,))
                 conn.execute(
-                    """
-                    INSERT INTO chunks_fts (chunk_id, doc_id, doc_title, section_header, content)
-                    VALUES (?, ?, ?, ?, ?);
-                    """,
+                    "INSERT INTO chunks_fts (chunk_id, doc_id, doc_title, section_header, content) VALUES (?, ?, ?, ?, ?);",
                     (c.chunk_id, c.doc_id, c.doc_title, c.section_header or "", c.content),
                 )
 
-    async def dense_search(
+    async def upsert_chunks(self, chunks: list[DocumentChunk]) -> None:
+        """Upsert chunks into both relational table and FTS5 index."""
+        if not chunks:
+            return
+        await asyncio.to_thread(self._sync_upsert_chunks, chunks)
+
+    async def upsert_document_and_chunks(self, doc: Any) -> None:
+        """Upsert document metadata and its chunks together."""
+        await asyncio.to_thread(
+            self._sync_upsert_document,
+            doc.doc_id, doc.title, doc.source_url, doc.mime_type,
+            doc.owner_email, doc.allowed_emails, doc.allowed_domain, doc.last_modified,
+        )
+        if doc.chunks:
+            await asyncio.to_thread(self._sync_upsert_chunks, doc.chunks)
+
+    def _sync_dense_search(
         self,
         query_vector: list[float],
-        top_k: int = 15,
-        user_email: str | None = None,
-        doc_ids: list[str] | None = None,
-        filters: dict[str, Any] | None = None,
+        top_k: int,
+        user_email: str | None,
+        doc_ids: list[str] | None,
+        filters: dict[str, Any] | None,
     ) -> list[DocumentChunk]:
-        """Perform vectorized cosine similarity search using NumPy."""
         q_vec = np.array(query_vector, dtype=np.float32)
         q_norm = np.linalg.norm(q_vec)
         if q_norm == 0:
             return []
-
         q_unit = q_vec / q_norm
 
         where_clauses = ["c.embedding IS NOT NULL"]
         params: list[Any] = []
-
         if doc_ids:
             placeholders = ",".join("?" for _ in doc_ids)
             where_clauses.append(f"c.doc_id IN ({placeholders})")
@@ -230,7 +247,6 @@ class EmbeddedVectorStore:
         join_docs = ""
         mime_type = filters.get("mime_type") if filters else None
         owner_email = filters.get("owner_email") if filters else None
-
         if mime_type or owner_email:
             join_docs = "JOIN documents d ON d.doc_id = c.doc_id"
             if mime_type:
@@ -242,7 +258,7 @@ class EmbeddedVectorStore:
 
         where_stmt = " AND ".join(where_clauses)
         with self._lock, self._get_connection() as conn:
-            cursor = conn.execute(
+            rows = conn.execute(
                 f"""
                 SELECT c.chunk_id, c.doc_id, c.doc_title, c.source_url, c.section_header,
                        c.content, c.token_count, c.chunk_index, c.allowed_emails, c.allowed_domain,
@@ -252,59 +268,54 @@ class EmbeddedVectorStore:
                 WHERE {where_stmt};
                 """,
                 tuple(params),
-            )
-            rows = cursor.fetchall()
+            ).fetchall()
 
         if not rows:
             return []
 
-        # Vectorized batch cosine similarity
         scored_chunks: list[tuple[float, DocumentChunk]] = []
         for r in rows:
             emails = json.loads(r["allowed_emails"]) if r["allowed_emails"] else []
-            domain = r["allowed_domain"]
-            if user_email and not self._check_user_permission(user_email, emails, domain):
+            if user_email and not self._check_user_permission(user_email, emails, r["allowed_domain"]):
                 continue
-
-            raw_blob = r["embedding"]
-            chunk_vec = np.frombuffer(raw_blob, dtype=np.float32)
+            chunk_vec = np.frombuffer(r["embedding"], dtype=np.float32)
             c_norm = np.linalg.norm(chunk_vec)
-            if c_norm > 0:
-                sim = float(np.dot(q_unit, chunk_vec / c_norm))
-            else:
-                sim = 0.0
-
-            emails = json.loads(r["allowed_emails"]) if r["allowed_emails"] else []
+            sim = float(np.dot(q_unit, chunk_vec / c_norm)) if c_norm > 0 else 0.0
             chunk = DocumentChunk(
-                chunk_id=r["chunk_id"],
-                doc_id=r["doc_id"],
-                doc_title=r["doc_title"],
-                source_url=r["source_url"],
-                section_header=r["section_header"],
-                content=r["content"],
-                token_count=r["token_count"],
-                chunk_index=r["chunk_index"],
-                allowed_emails=emails,
-                allowed_domain=r["allowed_domain"],
+                chunk_id=r["chunk_id"], doc_id=r["doc_id"], doc_title=r["doc_title"],
+                source_url=r["source_url"], section_header=r["section_header"],
+                content=r["content"], token_count=r["token_count"], chunk_index=r["chunk_index"],
+                allowed_emails=emails, allowed_domain=r["allowed_domain"],
                 embedding=chunk_vec.tolist(),
                 created_at=datetime.fromisoformat(r["created_at"]),
                 updated_at=datetime.fromisoformat(r["updated_at"]),
             )
             scored_chunks.append((sim, chunk))
 
-        # Sort descending by cosine similarity
         scored_chunks.sort(key=lambda x: x[0], reverse=True)
         return [chunk for _, chunk in scored_chunks[:top_k]]
 
-    async def sparse_search(
+    async def dense_search(
         self,
-        query: str,
+        query_vector: list[float],
         top_k: int = 15,
         user_email: str | None = None,
         doc_ids: list[str] | None = None,
         filters: dict[str, Any] | None = None,
     ) -> list[DocumentChunk]:
-        """Perform BM25 full-text search via SQLite FTS5."""
+        """Perform vectorized cosine similarity search using NumPy."""
+        return await asyncio.to_thread(
+            self._sync_dense_search, query_vector, top_k, user_email, doc_ids, filters
+        )
+
+    def _sync_sparse_search(
+        self,
+        query: str,
+        top_k: int,
+        user_email: str | None,
+        doc_ids: list[str] | None,
+        filters: dict[str, Any] | None,
+    ) -> list[DocumentChunk]:
         clean_terms = [t for t in query.split() if t.isalnum()]
         if not clean_terms:
             return []
@@ -321,7 +332,6 @@ class EmbeddedVectorStore:
         join_docs = ""
         mime_type = filters.get("mime_type") if filters else None
         owner_email = filters.get("owner_email") if filters else None
-
         if mime_type or owner_email:
             join_docs = "JOIN documents d ON d.doc_id = c.doc_id"
             if mime_type:
@@ -334,7 +344,7 @@ class EmbeddedVectorStore:
         params.append(top_k)
         where_stmt = " AND ".join(where_clauses)
         with self._lock, self._get_connection() as conn:
-            cursor = conn.execute(
+            rows = conn.execute(
                 f"""
                 SELECT c.chunk_id, c.doc_id, c.doc_title, c.source_url, c.section_header,
                        c.content, c.token_count, c.chunk_index, c.allowed_emails, c.allowed_domain,
@@ -347,40 +357,41 @@ class EmbeddedVectorStore:
                 LIMIT ?;
                 """,
                 tuple(params),
-            )
-            rows = cursor.fetchall()
+            ).fetchall()
 
         results: list[DocumentChunk] = []
         for r in rows:
             emails = json.loads(r["allowed_emails"]) if r["allowed_emails"] else []
-            domain = r["allowed_domain"]
-            if user_email and not self._check_user_permission(user_email, emails, domain):
+            if user_email and not self._check_user_permission(user_email, emails, r["allowed_domain"]):
                 continue
-
             raw_blob = r["embedding"]
             emb = np.frombuffer(raw_blob, dtype=np.float32).tolist() if raw_blob else None
-            emails = json.loads(r["allowed_emails"]) if r["allowed_emails"] else []
             results.append(
                 DocumentChunk(
-                    chunk_id=r["chunk_id"],
-                    doc_id=r["doc_id"],
-                    doc_title=r["doc_title"],
-                    source_url=r["source_url"],
-                    section_header=r["section_header"],
-                    content=r["content"],
-                    token_count=r["token_count"],
-                    chunk_index=r["chunk_index"],
-                    allowed_emails=emails,
-                    allowed_domain=r["allowed_domain"],
-                    embedding=emb,
+                    chunk_id=r["chunk_id"], doc_id=r["doc_id"], doc_title=r["doc_title"],
+                    source_url=r["source_url"], section_header=r["section_header"],
+                    content=r["content"], token_count=r["token_count"], chunk_index=r["chunk_index"],
+                    allowed_emails=emails, allowed_domain=r["allowed_domain"], embedding=emb,
                     created_at=datetime.fromisoformat(r["created_at"]),
                     updated_at=datetime.fromisoformat(r["updated_at"]),
                 )
             )
         return results
 
-    async def list_documents(self) -> list[dict[str, Any]]:
-        """List all indexed documents and chunk counts."""
+    async def sparse_search(
+        self,
+        query: str,
+        top_k: int = 15,
+        user_email: str | None = None,
+        doc_ids: list[str] | None = None,
+        filters: dict[str, Any] | None = None,
+    ) -> list[DocumentChunk]:
+        """Perform BM25 full-text search via SQLite FTS5."""
+        return await asyncio.to_thread(
+            self._sync_sparse_search, query, top_k, user_email, doc_ids, filters
+        )
+
+    def _sync_list_documents(self) -> list[dict[str, Any]]:
         with self._lock, self._get_connection() as conn:
             cursor = conn.execute(
                 """
@@ -388,31 +399,83 @@ class EmbeddedVectorStore:
                        COUNT(c.chunk_id) as chunk_count
                 FROM documents d
                 LEFT JOIN document_chunks c ON d.doc_id = c.doc_id
-                GROUP BY d.doc_id;
+                GROUP BY d.doc_id
+                ORDER BY d.title ASC;
                 """
             )
             return [dict(r) for r in cursor.fetchall()]
 
-    async def delete_document(self, doc_id: str) -> None:
-        """Cascade delete a document and its FTS5 index entries."""
+    async def list_documents(self) -> list[dict[str, Any]]:
+        """List all indexed documents and chunk counts."""
+        return await asyncio.to_thread(self._sync_list_documents)
+
+    async def get_sync_status(self) -> dict[str, Any]:
+        """Return aggregate sync status (last_sync_at, total_documents, total_chunks)."""
+        docs = await self.list_documents()
+        last_sync = max((d["synced_at"] for d in docs if d.get("synced_at")), default=None)
+        return {
+            "last_sync_at": last_sync,
+            "total_documents": len(docs),
+            "total_chunks": sum(d.get("chunk_count", 0) for d in docs),
+        }
+
+    def _sync_get_document_timestamps(self) -> dict[str, datetime]:
+        with self._lock, self._get_connection() as conn:
+            rows = conn.execute("SELECT doc_id, last_modified FROM documents;").fetchall()
+            out: dict[str, datetime] = {}
+            for r in rows:
+                try:
+                    out[r["doc_id"]] = datetime.fromisoformat(r["last_modified"])
+                except Exception:
+                    pass
+            return out
+
+    async def get_document_timestamps(self) -> dict[str, datetime]:
+        """Return mapping of doc_id -> last_modified for incremental skip checks."""
+        return await asyncio.to_thread(self._sync_get_document_timestamps)
+
+    def _sync_delete_document(self, doc_id: str) -> None:
         with self._lock, self._get_connection() as conn:
             conn.execute("DELETE FROM chunks_fts WHERE doc_id = ?;", (doc_id,))
             conn.execute("DELETE FROM document_chunks WHERE doc_id = ?;", (doc_id,))
             conn.execute("DELETE FROM documents WHERE doc_id = ?;", (doc_id,))
 
-    async def exact_cache_lookup(self, query_hash: str, user_email: str) -> dict[str, Any] | None:
-        """Lookup exact match by SHA-256 hash."""
+    async def delete_document(self, doc_id: str) -> None:
+        """Cascade delete a document and its FTS5 index entries."""
+        await asyncio.to_thread(self._sync_delete_document, doc_id)
+
+    def _sync_delete_stale_drive_documents(
+        self, active_doc_ids: list[str], active_titles: set[str]
+    ) -> int:
+        active_set = set(active_doc_ids)
+        deleted = 0
         with self._lock, self._get_connection() as conn:
-            cursor = conn.execute(
-                """
-                SELECT answer, citations, tokens_used, created_at
-                FROM rag_query_cache
-                WHERE query_hash = ? AND user_email = ?
-                LIMIT 1;
-                """,
+            rows = conn.execute("SELECT doc_id, title, source_url FROM documents;").fetchall()
+            for r in rows:
+                doc_id = r["doc_id"]
+                src = r["source_url"] or ""
+                title_norm = (r["title"] or "").strip().lower()
+                is_stale_drive = doc_id not in active_set and not src.startswith("local://")
+                is_superseded_local = src.startswith("local://") and title_norm in active_titles
+                if is_stale_drive or is_superseded_local:
+                    conn.execute("DELETE FROM chunks_fts WHERE doc_id = ?;", (doc_id,))
+                    conn.execute("DELETE FROM document_chunks WHERE doc_id = ?;", (doc_id,))
+                    conn.execute("DELETE FROM documents WHERE doc_id = ?;", (doc_id,))
+                    deleted += 1
+        return deleted
+
+    async def delete_stale_drive_documents(
+        self, active_doc_ids: list[str], active_titles: set[str]
+    ) -> int:
+        """Delete Drive docs removed from Drive and local:// duplicates."""
+        return await asyncio.to_thread(self._sync_delete_stale_drive_documents, active_doc_ids, active_titles)
+
+    def _sync_exact_cache_lookup(self, query_hash: str, user_email: str) -> dict[str, Any] | None:
+        with self._lock, self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT answer, citations, tokens_used, created_at FROM rag_query_cache WHERE query_hash = ? AND user_email = ? LIMIT 1;",
                 (query_hash, user_email),
-            )
-            row = cursor.fetchone()
+            ).fetchone()
             if not row:
                 return None
             return {
@@ -422,47 +485,34 @@ class EmbeddedVectorStore:
                 "created_at": row["created_at"],
             }
 
-    async def semantic_cache_lookup(
-        self,
-        user_email: str,
-        query_vector: list[float],
-        threshold: float = 0.16,
+    async def exact_cache_lookup(self, query_hash: str, user_email: str) -> dict[str, Any] | None:
+        """Lookup exact match by SHA-256 hash."""
+        return await asyncio.to_thread(self._sync_exact_cache_lookup, query_hash, user_email)
+
+    def _sync_semantic_cache_lookup(
+        self, user_email: str, query_vector: list[float], threshold: float
     ) -> dict[str, Any] | None:
-        """Perform vectorized cosine distance match on cached query embeddings."""
         q_vec = np.array(query_vector, dtype=np.float32)
         q_norm = np.linalg.norm(q_vec)
         if q_norm == 0:
             return None
-
         q_unit = q_vec / q_norm
 
         with self._lock, self._get_connection() as conn:
-            cursor = conn.execute(
-                """
-                SELECT answer, citations, tokens_used, created_at, embedding
-                FROM rag_query_cache
-                WHERE user_email = ?;
-                """,
+            rows = conn.execute(
+                "SELECT answer, citations, tokens_used, created_at, embedding FROM rag_query_cache WHERE user_email = ?;",
                 (user_email,),
-            )
-            rows = cursor.fetchall()
+            ).fetchall()
 
         if not rows:
             return None
 
         best_hit: dict[str, Any] | None = None
         min_dist = float("inf")
-
         for r in rows:
-            blob = r["embedding"]
-            c_vec = np.frombuffer(blob, dtype=np.float32)
+            c_vec = np.frombuffer(r["embedding"], dtype=np.float32)
             c_norm = np.linalg.norm(c_vec)
-            if c_norm > 0:
-                sim = float(np.dot(q_unit, c_vec / c_norm))
-                dist = 1.0 - sim
-            else:
-                dist = 1.0
-
+            dist = 1.0 - float(np.dot(q_unit, c_vec / c_norm)) if c_norm > 0 else 1.0
             if dist < threshold and dist < min_dist:
                 min_dist = dist
                 best_hit = {
@@ -472,8 +522,42 @@ class EmbeddedVectorStore:
                     "distance": round(min_dist, 4),
                     "created_at": r["created_at"],
                 }
-
         return best_hit
+
+    async def semantic_cache_lookup(
+        self, user_email: str, query_vector: list[float], threshold: float = 0.16
+    ) -> dict[str, Any] | None:
+        """Perform vectorized cosine distance match on cached query embeddings."""
+        return await asyncio.to_thread(self._sync_semantic_cache_lookup, user_email, query_vector, threshold)
+
+    def _sync_store_cache(
+        self,
+        cache_id: str,
+        query_text: str,
+        query_hash: str,
+        user_email: str,
+        embedding: list[float],
+        answer: str,
+        citations: list[dict[str, Any]] | None,
+        tokens_used: int,
+    ) -> None:
+        emb_blob = np.array(embedding, dtype=np.float32).tobytes()
+        citations_json = json.dumps(citations or [])
+        now_str = datetime.now(timezone.utc).isoformat()
+        with self._lock, self._get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO rag_query_cache (
+                    cache_id, query_text, query_hash, user_email, embedding,
+                    answer, citations, tokens_used, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(cache_id) DO UPDATE SET
+                    answer=excluded.answer, citations=excluded.citations,
+                    embedding=excluded.embedding, tokens_used=excluded.tokens_used,
+                    created_at=excluded.created_at;
+                """,
+                (cache_id, query_text, query_hash, user_email, emb_blob, answer, citations_json, tokens_used, now_str),
+            )
 
     async def store_cache(
         self,
@@ -487,48 +571,22 @@ class EmbeddedVectorStore:
         tokens_used: int = 0,
     ) -> None:
         """Persist a newly generated answer into the query cache."""
-        emb_blob = np.array(embedding, dtype=np.float32).tobytes()
-        citations_json = json.dumps(citations or [])
-        now_str = datetime.now(timezone.utc).isoformat()
+        await asyncio.to_thread(
+            self._sync_store_cache, cache_id, query_text, query_hash, user_email,
+            embedding, answer, citations, tokens_used,
+        )
 
-        with self._lock, self._get_connection() as conn:
-            conn.execute(
-                """
-                INSERT INTO rag_query_cache (
-                    cache_id, query_text, query_hash, user_email, embedding,
-                    answer, citations, tokens_used, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(cache_id) DO UPDATE SET
-                    answer=excluded.answer,
-                    citations=excluded.citations,
-                    embedding=excluded.embedding,
-                    tokens_used=excluded.tokens_used,
-                    created_at=excluded.created_at;
-                """,
-                (
-                    cache_id,
-                    query_text,
-                    query_hash,
-                    user_email,
-                    emb_blob,
-                    answer,
-                    citations_json,
-                    tokens_used,
-                    now_str,
-                ),
-            )
-
-    async def invalidate_cache(self, doc_id: str | None = None) -> int:
-        """Invalidate query cache entries."""
+    def _sync_invalidate_cache(self, doc_id: str | None) -> int:
         with self._lock, self._get_connection() as conn:
             if doc_id:
-                cursor = conn.execute(
-                    "DELETE FROM rag_query_cache WHERE citations LIKE ?;",
-                    (f"%{doc_id}%",),
-                )
+                cursor = conn.execute("DELETE FROM rag_query_cache WHERE citations LIKE ?;", (f"%{doc_id}%",))
             else:
                 cursor = conn.execute("DELETE FROM rag_query_cache;")
             return cursor.rowcount
+
+    async def invalidate_cache(self, doc_id: str | None = None) -> int:
+        """Invalidate query cache entries."""
+        return await asyncio.to_thread(self._sync_invalidate_cache, doc_id)
 
 
 _GLOBAL_STORE: EmbeddedVectorStore | None = None

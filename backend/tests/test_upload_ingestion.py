@@ -216,3 +216,49 @@ async def test_full_sync_deletes_stale_drive_documents(tmp_path) -> None:
     assert stats["deleted"] == 1
     remaining = await store.list_documents()
     assert [d["doc_id"] for d in remaining] == ["drive_active_1"]
+
+
+@pytest.mark.asyncio
+async def test_full_sync_skips_unchanged_drive_files(tmp_path) -> None:
+    """Verify run_full_sync skips files whose modifiedTime matches the stored timestamp."""
+    from datetime import datetime, timezone
+
+    from backend.services.embedded_store import EmbeddedVectorStore
+
+    store = EmbeddedVectorStore(db_path=tmp_path / "sync_skip.db")
+    unchanged_dt = datetime(2026, 11, 28, 10, 0, 0, tzinfo=timezone.utc)
+    await store.upsert_document(
+        doc_id="drive_unchanged",
+        title="policy.md",
+        source_url="https://drive.google.com/file/d/drive_unchanged/view",
+        mime_type="text/markdown",
+        owner_email="user@test.com",
+        last_modified=unchanged_dt,
+    )
+
+    mock_drive = MagicMock()
+    mock_drive.get_all_files_in_folder = AsyncMock(
+        return_value=[
+            {
+                "id": "drive_unchanged",
+                "name": "policy.md",
+                "mimeType": "text/markdown",
+                "webViewLink": "https://drive.google.com/file/d/drive_unchanged/view",
+                "owners": [{"emailAddress": "user@test.com"}],
+                "modifiedTime": "2026-11-28T10:00:00Z",
+            }
+        ]
+    )
+    mock_drive.get_document_as_markdown = AsyncMock()
+
+    manager = SyncManager(
+        db_pool=store,
+        drive_client=mock_drive,
+        chunker=MagicMock(),
+        embedder=MagicMock(),
+    )
+    stats = await manager.run_full_sync()
+    assert stats["skipped"] == 1
+    assert stats["processed"] == 0
+    assert stats["deleted"] == 0
+    mock_drive.get_document_as_markdown.assert_not_awaited()

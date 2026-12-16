@@ -25,7 +25,7 @@ from backend.api.v1 import evals_router, query_router, sync_router
 from backend.core.config import get_settings
 from backend.core.logging import get_logger
 from backend.ingestion import SyncManager
-from backend.services.database import close_pool, create_pool, run_migrations
+from backend.services.database import PostgresVectorStore, close_pool, create_pool, run_migrations
 
 logger = get_logger(__name__)
 
@@ -71,8 +71,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     # 1. Database pool & fallback
     try:
-        db_pool = await create_pool()
-        await run_migrations(db_pool)
+        raw_pool = await create_pool()
+        await run_migrations(raw_pool)
+        db_pool: Any = PostgresVectorStore(raw_pool)
+        app.state.raw_pg_pool = raw_pool
         app.state.db_pool = db_pool
         app.state.storage_backend = "postgres"
         logger.info("postgres_backend_ready")
@@ -146,9 +148,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     # ----- Shutdown -----
     logger.info("application_shutdown_begin")
-    if getattr(app.state, "storage_backend", None) == "postgres" and hasattr(app.state, "db_pool"):
+    if getattr(app.state, "storage_backend", None) == "postgres" and hasattr(app.state, "raw_pg_pool"):
         try:
-            await close_pool(app.state.db_pool)
+            await close_pool(app.state.raw_pg_pool)
         except Exception as exc:
             logger.warning("postgres_pool_close_failed", error=str(exc))
     logger.info("application_shutdown_complete")

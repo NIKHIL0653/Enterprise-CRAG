@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -62,6 +62,23 @@ class Settings(BaseSettings):
         SYNC_POLL_INTERVAL_SECONDS: How often (in seconds) the background
             sync worker polls Google Drive for changes.
     """
+
+    # ------------------------------------------------------------------ #
+    # Validators                                                          #
+    # ------------------------------------------------------------------ #
+    @field_validator(
+        "GEMINI_API_KEY",
+        "COHERE_API_KEY",
+        "DATABASE_URL",
+        "NVIDIA_API_KEY",
+        "LANGFUSE_SECRET_KEY",
+        "LANGFUSE_PUBLIC_KEY",
+        "GOOGLE_DRIVE_FOLDER_ID",
+        mode="before",
+    )
+    @classmethod
+    def _strip_whitespace(cls, v: object) -> object:
+        return v.strip() if isinstance(v, str) else v
 
     # ------------------------------------------------------------------ #
     # Application                                                           #

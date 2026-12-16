@@ -201,4 +201,5 @@ class RAGState(TypedDict, total=False):
     is_faithful: bool
     trace_id: str
     token_usage: dict[str, Any]
+    retry_count: int
     error: str | None

@@ -8,6 +8,9 @@
 
 Knowledge RAG is a production-grade, Corrective Retrieval-Augmented Generation (CRAG) system built over Google Workspace. It integrates live Google Drive document synchronization, document-level access control (ACL), multi-tier semantic caching, hybrid search, cross-encoder reranking, and self-correcting faithfulness verification to deliver enterprise knowledge with zero hallucination.
 
+> **Live Cloud Run Demo:** https://enterprise-crag-5ntvoxpjdq-uc.a.run.app/chat  
+> **Cloud Stack:** Stateless Docker container on **Google Cloud Run** (`us-central1`, dedicated least-privilege Service Account + Secret Manager, auto-scaling `0 → 10`) backed by **Neon Serverless PostgreSQL (`pgvector`)**, **Cloud Logging / Monitoring**, and **Langfuse** (tokens & cost by type/model).
+
 ---
 
 ## Architecture Overview

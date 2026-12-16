@@ -129,40 +129,33 @@ async def sync_status(request: Request) -> dict[str, Any]:
         - ``total_documents``: Total count of indexed documents.
         - ``total_chunks``: Total count of stored document chunks.
     """
-    pool = request.app.state.db_pool
+    store = request.app.state.db_pool
     log = logger.bind(endpoint="sync_status")
     log.debug("fetching_sync_status")
 
-    from backend.services.embedded_store import EmbeddedVectorStore
+    from backend.services.database import as_store
 
-    if isinstance(pool, EmbeddedVectorStore):
-        docs = await pool.list_documents()
-        total_chunks = sum(d.get("chunk_count", 0) for d in docs)
-        status = {
-            "last_sync_at": docs[0]["synced_at"] if docs else None,
-            "total_documents": len(docs),
-            "total_chunks": total_chunks,
-        }
-        log.info("sync_status_fetched_from_embedded_store", **status)
-        return status
-
-    async with pool.acquire() as conn:
-        doc_row = await conn.fetchrow(
-            "SELECT COUNT(*) AS total_documents, MAX(synced_at) AS last_sync_at "
-            "FROM documents;"
-        )
-        chunk_row = await conn.fetchrow(
-            "SELECT COUNT(*) AS total_chunks FROM document_chunks;"
-        )
-
-    last_sync_at = doc_row["last_sync_at"]
-    status: dict[str, Any] = {
-        "last_sync_at": last_sync_at.isoformat() if last_sync_at else None,
-        "total_documents": doc_row["total_documents"],
-        "total_chunks": chunk_row["total_chunks"],
-    }
+    status = await as_store(store).get_sync_status()
     log.info("sync_status_fetched", **status)
     return status
+
+
+def _deduplicate_documents(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deduplicate documents by title, preferring Drive-synced URLs over local://."""
+    by_title: dict[str, dict[str, Any]] = {}
+    for doc in docs:
+        key = (doc.get("title") or doc.get("doc_id") or "").strip().lower()
+        existing = by_title.get(key)
+        if existing is None:
+            by_title[key] = doc
+            continue
+        new_is_drive = str(doc.get("source_url") or "").startswith("http")
+        old_is_drive = str(existing.get("source_url") or "").startswith("http")
+        if new_is_drive and not old_is_drive:
+            by_title[key] = doc
+        elif new_is_drive == old_is_drive and (doc.get("chunk_count", 0) > existing.get("chunk_count", 0)):
+            by_title[key] = doc
+    return sorted(by_title.values(), key=lambda d: (d.get("title") or "").lower())
 
 
 @router.get(
@@ -171,34 +164,11 @@ async def sync_status(request: Request) -> dict[str, Any]:
     description="Returns metadata and chunk count for each indexed document.",
 )
 async def list_documents(request: Request) -> list[dict[str, Any]]:
-    """Return all indexed documents with their chunk counts."""
-    pool = request.app.state.db_pool
-    from backend.services.embedded_store import EmbeddedVectorStore
+    """Return all indexed documents with their chunk counts, deduplicated by title."""
+    from backend.services.database import as_store
 
-    if isinstance(pool, EmbeddedVectorStore):
-        return await pool.list_documents()
-
-    async with pool.acquire() as conn:
-        rows = await conn.fetch(
-            """
-            SELECT d.doc_id, d.title, d.source_url, d.mime_type, d.synced_at, COUNT(c.chunk_id) AS chunk_count
-            FROM documents d
-            LEFT JOIN document_chunks c ON d.doc_id = c.doc_id
-            GROUP BY d.doc_id, d.title, d.source_url, d.mime_type, d.synced_at
-            ORDER BY d.title ASC;
-            """
-        )
-    return [
-        {
-            "doc_id": r["doc_id"],
-            "title": r["title"],
-            "source_url": r["source_url"],
-            "mime_type": r["mime_type"],
-            "synced_at": r["synced_at"].isoformat() if r["synced_at"] else None,
-            "chunk_count": r["chunk_count"],
-        }
-        for r in rows
-    ]
+    docs = await as_store(request.app.state.db_pool).list_documents()
+    return _deduplicate_documents(docs)
 
 
 @router.post(

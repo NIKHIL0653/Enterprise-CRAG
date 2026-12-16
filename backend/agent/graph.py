@@ -29,6 +29,7 @@ from backend.agent.nodes import (
     grade_relevance_node,
     intent_route_node,
     retrieve_node,
+    rewrite_query_node,
     safe_fallback_node,
     verify_faithfulness_node,
 )
@@ -92,15 +93,12 @@ class WorkspaceRAGGraph:
 
     @staticmethod
     def _route_relevance(state: RAGState) -> str:
-        """Conditional-edge router after ``grade_relevance``.
-
-        Args:
-            state: Current graph state.
-
-        Returns:
-            ``"generate"`` when ``is_relevant`` is truthy, else ``"fallback"``.
-        """
-        return "generate" if state.get("is_relevant") else "fallback"
+        """Conditional-edge router after ``grade_relevance``."""
+        if state.get("is_relevant"):
+            return "generate"
+        if int(state.get("retry_count", 0)) < 1:
+            return "rewrite"
+        return "fallback"
 
     @staticmethod
     def _route_faithfulness(state: RAGState) -> str:
@@ -168,11 +166,17 @@ class WorkspaceRAGGraph:
             intent_route_node,
             llm_client=self._llm_client,
         )
+        bound_rewrite = functools.partial(
+            rewrite_query_node,
+            llm_client=self._llm_client,
+            langfuse_client=self._langfuse,
+        )
 
         # Register nodes.
         graph.add_node("intent_route", bound_intent_route)
         graph.add_node("retrieve", bound_retrieve)
         graph.add_node("grade_relevance", bound_grade_relevance)
+        graph.add_node("rewrite", bound_rewrite)
         graph.add_node("generate", bound_generate)
         graph.add_node("verify_faithfulness", bound_verify)
         graph.add_node("fallback", safe_fallback_node)
@@ -185,6 +189,7 @@ class WorkspaceRAGGraph:
             {END: END, "retrieve": "retrieve"},
         )
         graph.add_edge("retrieve", "grade_relevance")
+        graph.add_edge("rewrite", "retrieve")
         graph.add_edge("generate", "verify_faithfulness")
         graph.add_edge("fallback", END)
 
@@ -192,7 +197,7 @@ class WorkspaceRAGGraph:
         graph.add_conditional_edges(
             "grade_relevance",
             self._route_relevance,
-            {"generate": "generate", "fallback": "fallback"},
+            {"generate": "generate", "rewrite": "rewrite", "fallback": "fallback"},
         )
         graph.add_conditional_edges(
             "verify_faithfulness",
@@ -215,6 +220,7 @@ class WorkspaceRAGGraph:
         session_id: str,
         history: list[dict[str, str]] | list[Any] | None = None,
         doc_ids: list[str] | None = None,
+        on_stage: Any = None,
     ) -> RAGState:
         """Execute the RAG pipeline for a single question.
 
@@ -277,6 +283,7 @@ class WorkspaceRAGGraph:
                 "completion_tokens": 0,
                 "total_tokens": 0,
             },
+            "retry_count": 0,
             "error": None,
         }
 
@@ -293,13 +300,33 @@ class WorkspaceRAGGraph:
                     "git_sha": os.getenv("GITHUB_SHA", "local")[:8],
                 },
             ) as span:
+                if hasattr(span, "update_trace"):
+                    span.update_trace(
+                        name="workspace-rag-pipeline",
+                        session_id=session_id,
+                        user_id=user_email,
+                    )
+                elif hasattr(self._langfuse, "update_current_trace"):
+                    self._langfuse.update_current_trace(
+                        name="workspace-rag-pipeline",
+                        session_id=session_id,
+                        user_id=user_email,
+                    )
                 real_trace_id = (
                     self._langfuse.get_current_trace_id()
                     if hasattr(self._langfuse, "get_current_trace_id")
                     else None
                 ) or getattr(span, "trace_id", None) or trace_id
                 try:
-                    final_state: RAGState = await self._compiled.ainvoke(initial_state)
+                    if on_stage is not None and hasattr(self._compiled, "astream"):
+                        final_state = dict(initial_state)  # type: ignore[assignment]
+                        async for update in self._compiled.astream(initial_state, stream_mode="updates"):
+                            for node_name, node_out in update.items():
+                                if isinstance(node_out, dict):
+                                    final_state.update(node_out)
+                                await on_stage(node_name)
+                    else:
+                        final_state = await self._compiled.ainvoke(initial_state)
                 except Exception as exc:
                     run_log.error("pipeline_error", error=str(exc))
                     span.update(output={"error": str(exc)}, level="ERROR")
@@ -326,6 +353,8 @@ class WorkspaceRAGGraph:
                 token_usage.update(costs)
                 final_state["token_usage"] = token_usage
 
+                in_cost = round((prompt_tok / 1_000_000) * settings.GEMINI_INPUT_COST_PER_M, 6)
+                out_cost = round((comp_tok / 1_000_000) * settings.GEMINI_OUTPUT_COST_PER_M, 6)
                 span.update(
                     output={
                         "answer": final_state.get("answer", ""),
@@ -334,10 +363,15 @@ class WorkspaceRAGGraph:
                         "is_faithful": final_state.get("is_faithful"),
                         "cost_usd": costs["total_cost_usd"],
                     },
-                    usage={
+                    usage_details={
                         "input": prompt_tok,
                         "output": comp_tok,
                         "total": tot_tok,
+                    },
+                    cost_details={
+                        "input": in_cost,
+                        "output": out_cost,
+                        "total": costs["total_cost_usd"],
                     },
                     level="DEFAULT",
                 )

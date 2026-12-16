@@ -170,7 +170,15 @@ async def test_api_list_documents_endpoint() -> None:
                 "mime_type": "text/markdown",
                 "synced_at": None,
                 "chunk_count": 5,
-            }
+            },
+            {
+                "doc_id": "drive_1",
+                "title": "Engineering Handbook",
+                "source_url": "https://docs.google.com/document/d/drive_1/edit",
+                "mime_type": "text/markdown",
+                "synced_at": None,
+                "chunk_count": 5,
+            },
         ]
     )
     app.state.db_pool = mock_pool
@@ -182,5 +190,5 @@ async def test_api_list_documents_endpoint() -> None:
     assert response.status_code == 200
     docs = response.json()
     assert len(docs) == 1
-    assert docs[0]["doc_id"] == "doc_1"
+    assert docs[0]["doc_id"] == "drive_1"
     assert docs[0]["chunk_count"] == 5

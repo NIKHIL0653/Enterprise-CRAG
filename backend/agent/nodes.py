@@ -90,26 +90,27 @@ async def _nvidia_nim_generate_with_usage(prompt: str) -> tuple[str, dict[str, i
         "prompt_tokens": prompt_tok,
         "completion_tokens": comp_tok,
         "total_tokens": int(raw_usage.get("total_tokens") or (prompt_tok + comp_tok)),
+        "model": settings.NVIDIA_FAST_MODEL,
     }
     return text, usage
 
 
-def _extract_gemini_usage(response: Any, prompt: str, text: str) -> dict[str, int]:
+def _extract_gemini_usage(response: Any, prompt: str, text: str, model_name: str) -> dict[str, Any]:
     metadata = getattr(response, "usage_metadata", None)
     if metadata:
         p = getattr(metadata, "prompt_token_count", 0) or 0
         c = getattr(metadata, "candidates_token_count", 0) or 0
         t = getattr(metadata, "total_token_count", 0) or (p + c)
-        return {"prompt_tokens": p, "completion_tokens": c, "total_tokens": t}
+        return {"prompt_tokens": p, "completion_tokens": c, "total_tokens": t, "model": model_name.removeprefix("models/")}
     p_est = max(1, len(prompt.split()))
     c_est = max(1, len(text.split()))
-    return {"prompt_tokens": p_est, "completion_tokens": c_est, "total_tokens": p_est + c_est}
+    return {"prompt_tokens": p_est, "completion_tokens": c_est, "total_tokens": p_est + c_est, "model": model_name.removeprefix("models/")}
 
 
 async def _gemini_generate_with_usage(
     llm_client: Any,
     prompt: str,
-) -> tuple[str, dict[str, int]]:
+) -> tuple[str, dict[str, Any]]:
     """Call primary Gemini model with bounded retry, falling back to lightweight Gemini & NVIDIA NIM."""
     last_exc: Exception | None = None
     max_attempts = 2
@@ -117,7 +118,7 @@ async def _gemini_generate_with_usage(
         try:
             response = await asyncio.wait_for(llm_client.generate_content_async(prompt), timeout=15.0)
             text = response.text.strip()
-            return text, _extract_gemini_usage(response, prompt, text)
+            return text, _extract_gemini_usage(response, prompt, text, settings.GEMINI_MODEL)
         except Exception as exc:
             last_exc = exc
             err_str = str(exc).lower()
@@ -141,7 +142,7 @@ async def _gemini_generate_with_usage(
             response = await asyncio.wait_for(fb_client.generate_content_async(prompt), timeout=15.0)
             text = response.text.strip()
             log.info("gemini_fallback_succeeded", model=fallback_model)
-            return text, _extract_gemini_usage(response, prompt, text)
+            return text, _extract_gemini_usage(response, prompt, text, fallback_model)
         except Exception as fb_exc:
             last_exc = fb_exc
             log.warning("gemini_fallback_failed", model=fallback_model, error=str(fb_exc))
@@ -157,6 +158,46 @@ async def _gemini_generate_with_usage(
             log.warning("nvidia_nim_failover_failed", model=settings.NVIDIA_FAST_MODEL, error=str(nv_exc))
 
     raise RuntimeError(f"All LLM providers failed: {last_exc}") from last_exc
+
+
+async def _traced_generate(
+    llm_client: Any,
+    prompt: str,
+    *,
+    name: str,
+    langfuse_client: Any = None,
+) -> tuple[str, dict[str, Any]]:
+    """Run LLM generation once and record Langfuse usage_details + cost_details."""
+    clean_default_model = settings.GEMINI_MODEL.removeprefix("models/")
+    if langfuse_client and hasattr(langfuse_client, "start_as_current_observation"):
+        with langfuse_client.start_as_current_observation(
+            name=name,
+            as_type="generation",
+            model=clean_default_model,
+            input=prompt,
+        ) as gen_span:
+            text, usage = await _gemini_generate_with_usage(llm_client, prompt)
+            try:
+                p_tok = int(usage.get("prompt_tokens", 0))
+                c_tok = int(usage.get("completion_tokens", 0))
+                t_tok = int(usage.get("total_tokens", p_tok + c_tok))
+                in_cost = round((p_tok / 1_000_000) * settings.GEMINI_INPUT_COST_PER_M, 6)
+                out_cost = round((c_tok / 1_000_000) * settings.GEMINI_OUTPUT_COST_PER_M, 6)
+                gen_span.update(
+                    output=text,
+                    model=str(usage.get("model") or clean_default_model),
+                    usage_details={"input": p_tok, "output": c_tok, "total": t_tok},
+                    cost_details={
+                        "input": in_cost,
+                        "output": out_cost,
+                        "total": round(in_cost + out_cost, 6),
+                    },
+                )
+            except Exception as exc:
+                log.warning("langfuse_generation_update_failed", span=name, error=str(exc))
+            return text, usage
+
+    return await _gemini_generate_with_usage(llm_client, prompt)
 
 
 async def _gemini_generate(llm_client: Any, prompt: str) -> str:
@@ -317,6 +358,51 @@ async def retrieve_node(
 
 
 # ---------------------------------------------------------------------------
+# Node: rewrite_query (CRAG corrective re-retrieval)
+# ---------------------------------------------------------------------------
+
+
+async def rewrite_query_node(
+    state: RAGState,
+    llm_client: Any,
+    langfuse_client: Any = None,
+) -> dict[str, Any]:
+    """Rewrite the search query when initial retrieval yields irrelevant chunks."""
+    current_q = state.get("standalone_question") or state["question"]
+    retry_count = int(state.get("retry_count", 0)) + 1
+    token_usage = dict(state.get("token_usage") or {})
+    node_log = log.bind(node="rewrite_query", retry_count=retry_count)
+
+    prompt = (
+        "You are a search query optimizer for an enterprise knowledge base.\n"
+        "The initial search query did not return sufficiently relevant documents.\n"
+        "Rewrite the query using clearer keywords, synonyms, or expanded terms to improve document recall.\n"
+        "Output ONLY the rewritten search query.\n\n"
+        f"Original query: {current_q}\n"
+        "Rewritten query:"
+    )
+    rewritten = current_q
+    try:
+        text, usage = await _traced_generate(
+            llm_client, prompt, name="rewrite_query", langfuse_client=langfuse_client
+        )
+        if text and len(text.strip()) >= 3:
+            rewritten = text.strip().strip('"').strip("'")
+        token_usage["prompt_tokens"] = token_usage.get("prompt_tokens", 0) + int(usage.get("prompt_tokens", 0))
+        token_usage["completion_tokens"] = token_usage.get("completion_tokens", 0) + int(usage.get("completion_tokens", 0))
+        token_usage["total_tokens"] = token_usage.get("total_tokens", 0) + int(usage.get("total_tokens", 0))
+    except Exception as exc:
+        node_log.warning("rewrite_query_failed", error=str(exc))
+
+    node_log.info("node_done", original=current_q, rewritten=rewritten)
+    return {
+        "standalone_question": rewritten,
+        "retry_count": retry_count,
+        "token_usage": token_usage,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Node: grade_relevance
 # ---------------------------------------------------------------------------
 
@@ -424,28 +510,12 @@ async def grade_relevance_node(
     usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
     try:
-        if langfuse_client and hasattr(langfuse_client, "start_as_current_observation"):
-            try:
-                with langfuse_client.start_as_current_observation(
-                    name="grade_relevance_batch",
-                    as_type="generation",
-                    model=settings.GEMINI_MODEL,
-                    input=prompt,
-                ) as gen_span:
-                    raw, usage = await _gemini_generate_with_usage(llm_client, prompt)
-                    gen_span.update(
-                        output=raw,
-                        usage={
-                            "input": usage["prompt_tokens"],
-                            "output": usage["completion_tokens"],
-                            "total": usage["total_tokens"],
-                        },
-                        model=settings.GEMINI_MODEL,
-                    )
-            except Exception:
-                raw, usage = await _gemini_generate_with_usage(llm_client, prompt)
-        else:
-            raw, usage = await _gemini_generate_with_usage(llm_client, prompt)
+        raw, usage = await _traced_generate(
+            llm_client,
+            prompt,
+            name="grade_relevance_batch",
+            langfuse_client=langfuse_client,
+        )
 
         match = re.search(r"\{.*\}", raw, re.DOTALL)
         if not match:
@@ -672,28 +742,12 @@ async def generate_answer_node(
     )
 
     try:
-        if langfuse_client and hasattr(langfuse_client, "start_as_current_observation"):
-            try:
-                with langfuse_client.start_as_current_observation(
-                    name="generate_answer",
-                    as_type="generation",
-                    model=settings.GEMINI_MODEL,
-                    input=full_prompt,
-                ) as gen_span:
-                    answer, usage = await _gemini_generate_with_usage(llm_client, full_prompt)
-                    gen_span.update(
-                        output=answer,
-                        usage={
-                            "input": usage["prompt_tokens"],
-                            "output": usage["completion_tokens"],
-                            "total": usage["total_tokens"],
-                        },
-                        model=settings.GEMINI_MODEL,
-                    )
-            except Exception:
-                answer, usage = await _gemini_generate_with_usage(llm_client, full_prompt)
-        else:
-            answer, usage = await _gemini_generate_with_usage(llm_client, full_prompt)
+        answer, usage = await _traced_generate(
+            llm_client,
+            full_prompt,
+            name="generate_answer",
+            langfuse_client=langfuse_client,
+        )
 
         token_usage["prompt_tokens"] = token_usage.get("prompt_tokens", 0) + usage["prompt_tokens"]
         token_usage["completion_tokens"] = token_usage.get("completion_tokens", 0) + usage["completion_tokens"]
@@ -779,28 +833,12 @@ async def verify_faithfulness_node(
     )
 
     try:
-        if langfuse_client and hasattr(langfuse_client, "start_as_current_observation"):
-            try:
-                with langfuse_client.start_as_current_observation(
-                    name="verify_faithfulness",
-                    as_type="generation",
-                    model=settings.GEMINI_MODEL,
-                    input=prompt,
-                ) as gen_span:
-                    raw, usage = await _gemini_generate_with_usage(llm_client, prompt)
-                    gen_span.update(
-                        output=raw,
-                        usage={
-                            "input": usage["prompt_tokens"],
-                            "output": usage["completion_tokens"],
-                            "total": usage["total_tokens"],
-                        },
-                        model=settings.GEMINI_MODEL,
-                    )
-            except Exception:
-                raw, usage = await _gemini_generate_with_usage(llm_client, prompt)
-        else:
-            raw, usage = await _gemini_generate_with_usage(llm_client, prompt)
+        raw, usage = await _traced_generate(
+            llm_client,
+            prompt,
+            name="verify_faithfulness",
+            langfuse_client=langfuse_client,
+        )
 
         token_usage["prompt_tokens"] = token_usage.get("prompt_tokens", 0) + usage["prompt_tokens"]
         token_usage["completion_tokens"] = token_usage.get("completion_tokens", 0) + usage["completion_tokens"]

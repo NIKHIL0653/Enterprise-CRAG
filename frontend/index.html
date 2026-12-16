@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
   <title>Knowledge RAG</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
@@ -30,7 +30,7 @@
   </script>
   <style>
     * { box-sizing: border-box; }
-    body { background: #ffffff; color: #111111; }
+    html, body { background: #ffffff; color: #111111; height: 100%; overflow-x: hidden; max-width: 100%; }
 
     /* Scrollbar */
     ::-webkit-scrollbar { width: 4px; }
@@ -38,23 +38,33 @@
     ::-webkit-scrollbar-thumb { background: #e5e5e5; border-radius: 2px; }
 
     /* Prose for markdown */
-    .prose { color: #111111; font-size: 0.875rem; line-height: 1.65; }
-    .prose p { margin-bottom: 0.65rem; }
+    .prose { color: #111111; font-size: 0.875rem; line-height: 1.65; word-break: break-word; }
+    .prose p { margin-bottom: 0.75rem; }
     .prose p:last-child { margin-bottom: 0; }
     .prose strong { color: #000000; font-weight: 600; }
     .prose code { background: #f5f5f5; color: #111111; border: 1px solid #eaeaea; padding: 0.1rem 0.35rem; border-radius: 4px; font-size: 0.8rem; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-    .prose pre { background: #fafafa; border: 1px solid #eaeaea; border-radius: 6px; padding: 0.75rem 1rem; overflow-x: auto; margin: 0.5rem 0; }
+    .prose pre { background: #fafafa; border: 1px solid #eaeaea; border-radius: 6px; padding: 0.75rem 1rem; overflow-x: auto; margin: 0.65rem 0; }
     .prose pre code { background: none; border: none; padding: 0; }
-    .prose ul { list-style: none; margin: 0.4rem 0; padding: 0; }
-    .prose ul li { padding-left: 1rem; position: relative; margin-bottom: 0.25rem; }
-    .prose ul li::before { content: '—'; position: absolute; left: 0; color: #999999; }
-    .prose ol { list-style: decimal; padding-left: 1.25rem; margin: 0.4rem 0; }
-    .prose ol li { margin-bottom: 0.25rem; }
-    .prose h1, .prose h2, .prose h3 { color: #000000; font-weight: 600; letter-spacing: -0.015em; margin: 0.75rem 0 0.35rem; }
+    .prose ul { list-style: disc; margin: 0.5rem 0 0.75rem; padding-left: 1.25rem; }
+    .prose ul li { margin-bottom: 0.35rem; padding-left: 0.15rem; }
+    .prose ul li::marker { color: #999999; }
+    .prose ol { list-style: decimal; padding-left: 1.25rem; margin: 0.5rem 0 0.75rem; }
+    .prose ol li { margin-bottom: 0.35rem; }
+    .prose h1, .prose h2, .prose h3 { color: #000000; font-weight: 600; letter-spacing: -0.015em; margin: 0.9rem 0 0.4rem; }
     .prose h1 { font-size: 1rem; }
     .prose h2 { font-size: 0.925rem; }
     .prose h3 { font-size: 0.875rem; }
     .prose blockquote { border-left: 2px solid #111111; padding-left: 0.75rem; color: #666666; margin: 0.5rem 0; }
+
+    /* Desktop collapsible sidebar */
+    @media (min-width: 768px) {
+      #sidebar.desktop-collapsed {
+        width: 0 !important;
+        min-width: 0 !important;
+        border-right-width: 0 !important;
+        overflow: hidden !important;
+      }
+    }
 
     /* Input auto-resize */
     #queryInput { min-height: 42px; max-height: 180px; }
@@ -87,14 +97,19 @@
     .prompt-chip:active { background: #f0f0f0; }
   </style>
 </head>
-<body class="bg-white text-[#111111] flex h-screen overflow-hidden font-sans antialiased">
+<body class="bg-white text-[#111111] flex h-[100dvh] w-full max-w-full overflow-hidden font-sans antialiased">
 
-  <!-- ═══ FIXED LEFT SIDEBAR (KNOWLEDGE BASE) ═════════════════════════════ -->
-  <aside id="sidebar" class="w-64 flex-shrink-0 border-r border-[#eaeaea] bg-[#fafafa] flex flex-col h-full">
+  <!-- ═══ MOBILE SIDEBAR OVERLAY ══════════════════════════════════════════ -->
+  <div id="sidebarOverlay" onclick="closeMobileSidebar()"
+    class="fixed inset-0 bg-black/25 z-40 hidden md:hidden transition-opacity"></div>
+
+  <!-- ═══ COLLAPSIBLE LEFT SIDEBAR (KNOWLEDGE BASE) ═══════════════════════ -->
+  <aside id="sidebar"
+    class="fixed inset-y-0 left-0 z-50 w-64 -translate-x-full md:static md:translate-x-0 flex-shrink-0 border-r border-[#eaeaea] bg-[#fafafa] flex flex-col h-full transition-all duration-200">
     <!-- Brand & Status -->
     <div class="px-4 h-12 border-b border-[#eaeaea] flex items-center justify-between flex-shrink-0 bg-[#fafafa]">
-      <div class="flex items-center gap-2">
-        <div class="w-5 h-5 rounded bg-black flex items-center justify-center">
+      <div class="flex items-center gap-2 min-w-0">
+        <div class="w-5 h-5 rounded bg-black flex items-center justify-center flex-shrink-0">
           <svg width="11" height="11" viewBox="0 0 14 14" fill="none">
             <rect x="1" y="1" width="5" height="5" rx="1" fill="#ffffff"/>
             <rect x="8" y="1" width="5" height="5" rx="1" fill="#ffffff"/>
@@ -102,11 +117,19 @@
             <rect x="8" y="8" width="5" height="5" rx="1" fill="#ffffff"/>
           </svg>
         </div>
-        <span class="text-sm font-semibold text-black tracking-tight">Knowledge RAG</span>
+        <span class="text-sm font-semibold text-black tracking-tight truncate">Knowledge RAG</span>
       </div>
-      <div id="statusPill" class="flex items-center gap-1.5 px-2 py-0.5 rounded-full border border-[#eaeaea] bg-white text-[#666666]">
-        <span class="w-1.5 h-1.5 rounded-full bg-[#999999]" id="statusDot"></span>
-        <span id="statusText" class="font-mono text-[10px]">—</span>
+      <div class="flex items-center gap-1.5 flex-shrink-0">
+        <div id="statusPill" class="flex items-center gap-1.5 px-2 py-0.5 rounded-full border border-[#eaeaea] bg-white text-[#666666]">
+          <span class="w-1.5 h-1.5 rounded-full bg-[#999999]" id="statusDot"></span>
+          <span id="statusText" class="font-mono text-[10px]">—</span>
+        </div>
+        <button onclick="closeMobileSidebar()" aria-label="Close sidebar"
+          class="md:hidden p-1 text-[#666666] hover:text-black">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+            <path d="M12 4L4 12M4 4l8 8" stroke-linecap="round"/>
+          </svg>
+        </button>
       </div>
     </div>
 
@@ -149,8 +172,14 @@
   <!-- ═══ RIGHT PANE: CHAT AREA ═══════════════════════════════════════════ -->
   <div class="flex-1 flex flex-col h-full min-w-0 bg-white">
     <!-- Top Bar -->
-    <header class="border-b border-[#eaeaea] bg-white px-5 h-12 flex items-center justify-between flex-shrink-0">
-      <div class="flex items-center gap-5 h-full">
+    <header class="border-b border-[#eaeaea] bg-white px-4 sm:px-5 h-12 flex items-center justify-between flex-shrink-0">
+      <div class="flex items-center gap-4 sm:gap-5 h-full">
+        <button id="sidebarToggleBtn" onclick="toggleSidebar()" aria-label="Toggle Knowledge Base sidebar"
+          class="flex items-center justify-center w-7 h-7 rounded-md border border-[#eaeaea] bg-white text-[#666666] hover:text-black hover:border-[#111111] transition-colors">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+            <path d="M2.5 4h11M2.5 8h11M2.5 12h11" stroke-linecap="round"/>
+          </svg>
+        </button>
         <button id="tabChatBtn" onclick="switchView('chat')"
           class="h-full flex items-center text-xs font-medium text-black border-b-2 border-black transition-colors">
           Chat
@@ -173,7 +202,7 @@
     </header>
 
     <!-- Main Chat Container -->
-    <main id="chatContainer" class="flex-1 overflow-y-auto px-6 py-6 space-y-5">
+    <main id="chatContainer" class="flex-1 overflow-y-auto overflow-x-hidden px-3.5 sm:px-6 py-4 sm:py-6 space-y-5">
       <div class="max-w-3xl mx-auto w-full space-y-5" id="chatInner">
         <!-- Welcome card & prompt starters -->
         <div id="welcomeCard" class="space-y-4 pt-4">
@@ -198,7 +227,7 @@
     </main>
 
     <!-- Evaluations View (Hidden by default) -->
-    <section id="evalsView" class="hidden flex-1 overflow-y-auto px-6 py-6 bg-white">
+    <section id="evalsView" class="hidden flex-1 overflow-y-auto overflow-x-hidden px-3.5 sm:px-6 py-4 sm:py-6 bg-white">
       <div class="max-w-3xl mx-auto w-full space-y-6">
         <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-[#eaeaea]">
           <div>
@@ -226,7 +255,7 @@
     </section>
 
     <!-- Input Footer -->
-    <footer id="chatFooter" class="border-t border-[#eaeaea] bg-white px-6 py-3.5 flex-shrink-0">
+    <footer id="chatFooter" class="border-t border-[#eaeaea] bg-white px-3.5 sm:px-6 py-2.5 sm:py-3.5 flex-shrink-0">
       <div class="max-w-3xl mx-auto w-full">
         <div class="relative flex items-end gap-2">
           <textarea
@@ -275,6 +304,30 @@
     function clearChat() {
       chatHistory = [];
       chatInner.innerHTML = welcomeHTML;
+    }
+
+    // ── Responsive Collapsible Sidebar ────────────────────────────────────
+    function toggleSidebar() {
+      const sidebar = document.getElementById('sidebar');
+      const overlay = document.getElementById('sidebarOverlay');
+      if (window.innerWidth < 768) {
+        const isOpen = !sidebar.classList.contains('-translate-x-full');
+        if (isOpen) {
+          closeMobileSidebar();
+        } else {
+          sidebar.classList.remove('-translate-x-full');
+          overlay.classList.remove('hidden');
+        }
+      } else {
+        sidebar.classList.toggle('desktop-collapsed');
+      }
+    }
+
+    function closeMobileSidebar() {
+      const sidebar = document.getElementById('sidebar');
+      const overlay = document.getElementById('sidebarOverlay');
+      sidebar.classList.add('-translate-x-full');
+      overlay.classList.add('hidden');
     }
 
     // ── View Switcher & Evaluations ───────────────────────────────────────
@@ -353,12 +406,6 @@
     function renderEvals(data) {
       const container = document.getElementById('evalsContent');
       const dlBtn = document.getElementById('downloadReportBtn');
-      const runBtn = document.getElementById('runEvalBtn');
-      if (runBtn && data.live_evals_enabled === false) {
-        runBtn.classList.add('hidden');
-      } else if (runBtn) {
-        runBtn.classList.remove('hidden');
-      }
       container.innerHTML = '';
 
       if (!data.has_results) {
@@ -763,22 +810,11 @@
       const asBubble = addMessage('assistant', '');
       const contentEl = asBubble._contentEl;
 
-      const thinkingSteps = [
-        'Retrieving relevant documents...',
-        'Grading document relevance...',
-        'Verifying & generating answer...',
-      ];
-      let stepIdx = 0;
       contentEl.innerHTML = `
         <div class="thinking-indicator">
           <span class="thinking-dots"><span></span><span></span><span></span></span>
-          <span class="thinking-label font-mono text-xs">${thinkingSteps[0]}</span>
+          <span class="thinking-label font-mono text-xs">Retrieving relevant documents...</span>
         </div>`;
-      const thinkingTimer = setInterval(() => {
-        stepIdx = Math.min(stepIdx + 1, thinkingSteps.length - 1);
-        const lbl = contentEl.querySelector('.thinking-label');
-        if (lbl) lbl.textContent = thinkingSteps[stepIdx];
-      }, 1800);
 
       let fullAnswer = '';
       let metaPayload = null;
@@ -797,7 +833,6 @@
         });
 
         if (!res.ok) {
-          clearInterval(thinkingTimer);
           const err = await res.json().catch(() => ({}));
           contentEl.classList.remove('cursor-blink');
           contentEl.innerHTML = `<span class="text-[#666666]">${err.detail || err.error || 'Request failed.'}</span>`;
@@ -806,43 +841,72 @@
 
         const reader  = res.body.getReader();
         const decoder = new TextDecoder();
+        let sseBuffer = '';
 
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-
-          const raw = decoder.decode(value, { stream: true });
-          const lines = raw.split('\n');
-
-          for (const line of lines) {
+        const processSseFrame = (frame) => {
+          const lines = frame.split('\n');
+          for (const rawLine of lines) {
+            const line = rawLine.replace(/\r$/, '');
             if (!line.startsWith('data: ')) continue;
             const data = line.slice(6).trim();
             if (!data || data === '[DONE]') continue;
 
-            try {
-              const parsed = JSON.parse(data);
-              if ('citations' in parsed || 'cache_hit' in parsed) {
-                metaPayload = parsed;
-                continue;
+            if (data.startsWith('ERROR:')) {
+              try {
+                const errObj = JSON.parse(data.slice(6));
+                fullAnswer = errObj.error || errObj.details || 'An error occurred.';
+              } catch (_) {
+                fullAnswer = data.slice(6);
               }
-            } catch (_) {}
+              contentEl.innerHTML = `<span class="text-[#666666]">${fullAnswer}</span>`;
+              continue;
+            }
+
+            if (data.startsWith('{')) {
+              try {
+                const parsed = JSON.parse(data);
+                if ('status' in parsed && !startedStreaming) {
+                  const lbl = contentEl.querySelector('.thinking-label');
+                  if (lbl) lbl.textContent = parsed.status;
+                  continue;
+                }
+                if ('citations' in parsed || 'cache_hit' in parsed || 'latency_ms' in parsed) {
+                  metaPayload = parsed;
+                  continue;
+                }
+              } catch (_) {}
+            }
 
             if (!startedStreaming) {
               startedStreaming = true;
-              clearInterval(thinkingTimer);
               contentEl.classList.add('cursor-blink');
             }
             fullAnswer += data.replace(/\\n/g, '\n') + ' ';
-            contentEl.innerHTML = marked.parse(fullAnswer.trim());
+            const normalizedMd = fullAnswer.replace(/\n[ \t]+/g, '\n').trim();
+            contentEl.innerHTML = marked.parse(normalizedMd);
             chatContainer.scrollTop = chatContainer.scrollHeight;
+          }
+        };
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) {
+            sseBuffer += decoder.decode();
+            if (sseBuffer.trim()) processSseFrame(sseBuffer);
+            break;
+          }
+
+          sseBuffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+          const frames = sseBuffer.split('\n\n');
+          sseBuffer = frames.pop() || '';
+          for (const frame of frames) {
+            if (frame.trim()) processSseFrame(frame);
           }
         }
 
       } catch (err) {
-        clearInterval(thinkingTimer);
         contentEl.innerHTML = `<span class="text-[#666666]">Connection error: ${err.message}</span>`;
       } finally {
-        clearInterval(thinkingTimer);
         contentEl.classList.remove('cursor-blink');
         sendBtn.disabled = false;
 

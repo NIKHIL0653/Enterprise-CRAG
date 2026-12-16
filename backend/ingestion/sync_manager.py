@@ -117,10 +117,32 @@ class SyncManager:
 
         log.info("Files retrieved", count=len(files))
 
+        from backend.services.database import as_store
+
+        store = as_store(self._pool)
+        existing_timestamps: dict[str, datetime] = {}
+        try:
+            existing_timestamps = await store.get_document_timestamps()
+        except Exception as exc:
+            log.warning("fetch_existing_timestamps_failed", error=str(exc))
+
         processed = 0
+        skipped = 0
         failed = 0
 
         for file_meta in files:
+            file_id = file_meta.get("id", "")
+            modified_str = file_meta.get("modifiedTime", "")
+            if file_id and file_id in existing_timestamps and modified_str:
+                try:
+                    drive_dt = datetime.fromisoformat(modified_str.replace("Z", "+00:00"))
+                    stored_dt = existing_timestamps[file_id]
+                    if abs((drive_dt - stored_dt).total_seconds()) < 1.0:
+                        skipped += 1
+                        continue
+                except (ValueError, TypeError):
+                    pass
+
             doc = await self._process_file(file_meta)
             if doc is None:
                 failed += 1
@@ -145,7 +167,8 @@ class SyncManager:
 
         # Reconcile deleted/trashed/unshared Drive documents
         active_doc_ids = [f["id"] for f in files if f.get("id")]
-        deleted = await self._delete_stale_documents(active_doc_ids, log)
+        active_titles = {f.get("name", "").strip().lower() for f in files if f.get("name")}
+        deleted = await self._delete_stale_documents(active_doc_ids, log, active_titles=active_titles)
 
         if processed > 0 or deleted > 0:
             try:
@@ -159,6 +182,7 @@ class SyncManager:
         duration = time.monotonic() - start_time
         stats: dict[str, Any] = {
             "processed": processed,
+            "skipped": skipped,
             "deleted": deleted,
             "failed": failed,
             "duration_seconds": round(duration, 2),
@@ -166,33 +190,20 @@ class SyncManager:
         log.info("Full sync complete", **stats)
         return stats
 
-    async def _delete_stale_documents(self, active_doc_ids: list[str], log: Any) -> int:
-        """Delete Drive-synced documents that are no longer present in Drive."""
-        from backend.services.embedded_store import EmbeddedVectorStore
+    async def _delete_stale_documents(
+        self,
+        active_doc_ids: list[str],
+        log: Any,
+        active_titles: set[str] | None = None,
+    ) -> int:
+        """Delete stale Drive docs and local:// duplicates superseded by Drive."""
+        from backend.services.database import as_store
 
         deleted = 0
         try:
-            if isinstance(self._pool, EmbeddedVectorStore):
-                existing = await self._pool.list_documents()
-                active_set = set(active_doc_ids)
-                for doc in existing:
-                    doc_id = doc.get("doc_id", "")
-                    src = doc.get("source_url", "")
-                    if doc_id and doc_id not in active_set and not src.startswith("local://"):
-                        await self._pool.delete_document(doc_id)
-                        deleted += 1
-            else:
-                async with self._pool.acquire() as conn:
-                    if active_doc_ids:
-                        res: str = await conn.execute(
-                            "DELETE FROM documents WHERE doc_id != ALL($1::text[]) AND source_url NOT LIKE 'local://%'",
-                            active_doc_ids,
-                        )
-                    else:
-                        res = await conn.execute(
-                            "DELETE FROM documents WHERE source_url NOT LIKE 'local://%'"
-                        )
-                    deleted = int(res.split()[-1]) if res else 0
+            deleted = await as_store(self._pool).delete_stale_drive_documents(
+                active_doc_ids, active_titles or set()
+            )
             if deleted > 0:
                 log.info("stale_documents_deleted", count=deleted)
         except Exception as exc:
@@ -483,91 +494,9 @@ class SyncManager:
         )
         log.debug("Upserting document to database")
 
-        from backend.services.embedded_store import EmbeddedVectorStore
-        if isinstance(self._pool, EmbeddedVectorStore):
-            await self._pool.upsert_document(
-                doc_id=doc.doc_id,
-                title=doc.title,
-                source_url=doc.source_url,
-                mime_type=doc.mime_type,
-                owner_email=doc.owner_email,
-                allowed_emails=doc.allowed_emails,
-                allowed_domain=doc.allowed_domain,
-            )
-            await self._pool.upsert_chunks(doc.chunks)
-            log.info("Document upserted successfully via EmbeddedVectorStore", doc_id=doc.doc_id)
-            return
+        from backend.services.database import as_store
 
-        async with self._pool.acquire() as conn:
-            async with conn.transaction():
-                # --- Upsert document metadata ---
-                await conn.execute(
-                    """
-                    INSERT INTO documents (
-                        doc_id, title, source_url, mime_type, owner_email,
-                        allowed_emails, allowed_domain, last_modified, synced_at
-                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-                    ON CONFLICT (doc_id) DO UPDATE SET
-                        title          = EXCLUDED.title,
-                        source_url     = EXCLUDED.source_url,
-                        owner_email    = EXCLUDED.owner_email,
-                        allowed_emails = EXCLUDED.allowed_emails,
-                        allowed_domain = EXCLUDED.allowed_domain,
-                        last_modified  = EXCLUDED.last_modified,
-                        synced_at      = EXCLUDED.synced_at
-                    """,
-                    doc.doc_id,
-                    doc.title,
-                    doc.source_url,
-                    doc.mime_type,
-                    doc.owner_email,
-                    doc.allowed_emails,
-                    doc.allowed_domain,
-                    doc.last_modified,
-                    doc.synced_at,
-                )
-
-                # --- Remove stale chunks ---
-                deleted = await conn.execute(
-                    "DELETE FROM document_chunks WHERE doc_id = $1", doc.doc_id
-                )
-                log.debug("Stale chunks removed", result=deleted)
-
-                # --- Bulk-insert new chunks ---
-                chunk_rows = [
-                    (
-                        chunk.chunk_id,
-                        chunk.doc_id,
-                        chunk.doc_title,
-                        chunk.source_url,
-                        chunk.section_header,
-                        chunk.content,
-                        chunk.token_count,
-                        chunk.chunk_index,
-                        chunk.allowed_emails,
-                        chunk.allowed_domain,
-                        chunk.embedding,
-                        chunk.created_at,
-                        chunk.updated_at,
-                    )
-                    for chunk in doc.chunks
-                ]
-
-                await conn.executemany(
-                    """
-                    INSERT INTO document_chunks (
-                        chunk_id, doc_id, doc_title, source_url,
-                        section_header, content, token_count, chunk_index,
-                        allowed_emails, allowed_domain, embedding,
-                        created_at, updated_at
-                    ) VALUES (
-                        $1, $2, $3, $4, $5, $6, $7, $8,
-                        $9, $10, $11, $12, $13
-                    )
-                    """,
-                    chunk_rows,
-                )
-
+        await as_store(self._pool).upsert_document_and_chunks(doc)
         log.info("Document upserted successfully", doc_id=doc.doc_id)
 
     # Aliases for compatibility
