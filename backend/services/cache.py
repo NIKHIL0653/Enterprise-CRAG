@@ -21,7 +21,6 @@ equivalent phrasings share a single cache entry.
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 import time
 from typing import Any
