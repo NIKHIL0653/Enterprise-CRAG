@@ -1,242 +1,221 @@
-# Knowledge RAG — Enterprise Workspace Intelligence
+# WorkspaceRAG — Enterprise Corrective RAG over Google Workspace
 
-![CI](https://github.com/NIKHIL0653/Production-CRAG/actions/workflows/ci.yml/badge.svg)
+![CI/CD](https://github.com/NIKHIL0653/Production-CRAG/actions/workflows/ci.yml/badge.svg)
 ![Python 3.11](https://img.shields.io/badge/python-3.11-blue.svg)
 ![PostgreSQL 16](https://img.shields.io/badge/postgres-16%20%2B%20pgvector-336791.svg)
+![Cloud Run](https://img.shields.io/badge/deploy-Google%20Cloud%20Run-4285F4.svg)
 ![Langfuse](https://img.shields.io/badge/observability-Langfuse%20OTel-black.svg)
 ![License](https://img.shields.io/badge/license-MIT-green.svg)
 
-Knowledge RAG is a production-grade, Corrective Retrieval-Augmented Generation (CRAG) system built over Google Workspace. It integrates live Google Drive document synchronization, document-level access control (ACL), multi-tier semantic caching, hybrid search, cross-encoder reranking, and self-correcting faithfulness verification to deliver enterprise knowledge with zero hallucination.
+**WorkspaceRAG** is a production-grade **Corrective Retrieval-Augmented Generation (CRAG)** platform that lets teams query their live Google Drive documents in plain English—with strict access control, cited answers, sub-5ms repeat-query caching, and automated quality gates before every cloud deployment.
 
-> **Live Cloud Run Demo:** https://enterprise-crag-5ntvoxpjdq-uc.a.run.app/chat  
-> **Cloud Stack:** Stateless Docker container on **Google Cloud Run** (`us-central1`, dedicated least-privilege Service Account + Secret Manager, auto-scaling `0 → 10`) backed by **Neon Serverless PostgreSQL (`pgvector`)**, **Cloud Logging / Monitoring**, and **Langfuse** (tokens & cost by type/model).
+### Why This Is Not a Demo Project
+Most RAG demos stop at *"embed a PDF and call an LLM."* WorkspaceRAG solves the real-world engineering problems that break RAG in production:
+- **Zero-Stale Knowledge:** Incremental Google Drive sync + webhook support automatically updates changed documents and evicts outdated cached answers.
+- **95%+ Latency & Cost Reduction on Repeat Traffic:** Two-tier caching (exact SHA-256 + semantic vector match) answers repeated or rephrased questions in **< 5ms** without hitting paid LLM APIs.
+- **Self-Healing Retrieval & Multi-Provider Resilience:** Combines HNSW vector search, multi-column keyword search, Cohere cross-encoder reranking, corrective query rewriting, and a TTL circuit breaker across Gemini and NVIDIA NIM.
+- **Gated CI/CD to Google Cloud Run:** Every push to `main` must pass linting, 75 unit/integration tests (71% coverage), and automated RAG quality benchmarks before deploying to Cloud Run.
 
 ---
 
-## Architecture Overview
+## End-to-End Architecture
 
 ```mermaid
 flowchart TD
-    %% Custom Styling
-    classDef input fill:#e0f2fe,stroke:#0284c7,stroke-width:2px,color:#0f172a;
-    classDef cache fill:#fef3c7,stroke:#d97706,stroke-width:2px,color:#0f172a;
-    classDef agent fill:#ede9fe,stroke:#7c3aed,stroke-width:2px,color:#0f172a;
-    classDef db fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#0f172a;
-    classDef ext fill:#fee2e2,stroke:#dc2626,stroke-width:2px,color:#0f172a;
+    classDef input fill:#f4f4f5,stroke:#18181b,stroke-width:1.5px,color:#18181b;
+    classDef cache fill:#fef3c7,stroke:#d97706,stroke-width:1.5px,color:#18181b;
+    classDef agent fill:#ede9fe,stroke:#6d28d9,stroke-width:1.5px,color:#18181b;
+    classDef db fill:#dcfce7,stroke:#15803d,stroke-width:1.5px,color:#18181b;
+    classDef ops fill:#e0f2fe,stroke:#0369a1,stroke-width:1.5px,color:#18181b;
 
-    subgraph INGESTION [" Google Workspace Ingestion Pipeline "]
-        GDrive["Google Drive API<br/>(Service Account Auth)"]:::ext
-        Sync["Sync Manager<br/>(Incremental SHA-256)"]
-        Chunker["Semantic Chunker<br/>(512 tok / 64 overlap)"]
-        Embedder["Gemini Embedder<br/>(gemini-embedding-001)"]
-        
-        GDrive -->|Poll changes| Sync
-        Sync -->|Extract text and ACLs| Chunker
-        Chunker -->|768d vectors| Embedder
+    subgraph INGEST ["1. Ingestion & Sync Layer"]
+        Drive["Google Drive / Direct Upload<br/>(PDF, DOCX, MD, CSV)"]:::input
+        Sync["Sync Manager<br/>(Timestamp Skip + Stale Cleanup)"]
+        Chunk["Semantic Chunker + Title Context<br/>(512 tok / 50 overlap)"]
+        Emb["Gemini Embedder<br/>(gemini-embedding-001, 768d)"]
+        Drive --> Sync --> Chunk --> Emb
     end
 
-    subgraph STORAGE [" PostgreSQL 16 + pgvector Database "]
-        PGChunks[("document_chunks<br/>• ivfflat (cosine distance)<br/>• GIN tsvector (BM25 fulltext)<br/>• Row-level ACL security")]:::db
-        PGCache[("rag_query_cache<br/>• B-Tree exact hash index<br/>• ivfflat cosine distance index")]:::db
+    subgraph STORE ["2. Dual Storage & Two-Tier Cache"]
+        PG[("PostgreSQL 16 + pgvector<br/>HNSW + Multi-Column OR FTS<br/>(Fallback: SQLite FTS5 + NumPy)")]:::db
+        Cache{"Two-Tier Query Cache<br/>T1: SHA-256 Exact (&lt;5ms)<br/>T2: Cosine &le; 0.16 (~400ms)"}:::cache
+        Emb --> PG
+        Sync -.->|"Invalidate on change"| Cache
     end
 
-    Embedder -->|Upsert Chunks| PGChunks
-    Sync -.->|Invalidate on Edit| PGCache
+    subgraph CRAG ["3. Retrieval, Reranking & CRAG Agent"]
+        UI["FastAPI SSE + Web UI<br/>(http://localhost:8000/chat)"]:::input
+        Intent["Intent Route<br/>(Greeting Bypass / Follow-up Condense)"]:::agent
+        Ret["Hybrid Search (RRF k=60)<br/>+ Cohere rerank-v3.5"]:::agent
+        Grade{"Relevance Gate<br/>(Cohere Fast-Pass or LLM Batch)"}:::agent
+        Rewrite["Corrective Query Rewrite<br/>(Max 1 Retry)"]:::agent
+        Gen["Grounded Answer Generation<br/>(Gemini + Circuit-Breaker Failover)"]:::agent
+        Verify["Optional Faithfulness Guard<br/>&amp; Safe Fallback"]:::agent
 
-    subgraph CACHE_TIER [" Two-Tier Intelligent Caching "]
-        UserQuery["User Query<br/>(Streamlit / REST API)"]:::input
-        T1{"Tier-1: Canonical Exact<br/>SHA-256 Hash"}:::cache
-        T2{"Tier-2: Semantic Cache<br/>pgvector cosine <= 0.16"}:::cache
-        
-        UserQuery --> T1
-        T1 -->|HIT: < 2ms| FastAnswer["Return Cached Answer<br/>(0 API calls)"]
-        T1 -->|MISS| T2
-        T2 -->|HIT: ~380ms| FastAnswer
+        UI --> Cache
+        Cache -->|"Hit"| UI
+        Cache -->|"Miss"| Intent
+        Intent -->|"Chitchat"| UI
+        Intent -->|"Query"| Ret
+        Ret <--> PG
+        Ret --> Grade
+        Grade -->|"Pass"| Gen
+        Grade -->|"Low Score"| Rewrite --> Ret
+        Grade -->|"Retry Exhausted"| Verify
+        Gen --> Verify --> UI
+        Verify -.->|"Store Grounded Only"| Cache
     end
 
-    subgraph CRAG_AGENT [" LangGraph Corrective RAG (CRAG) Workflow "]
-        Intent{"Intent Router<br/>Conversational?"}
-        ConvBypass["Instant Chat Reply<br/>(Bypass Retrieval)"]
-        
-        T2 -->|MISS| Intent
-        Intent -->|Yes| ConvBypass
-        Intent -->|No| Hybrid["Hybrid Retrieval<br/>Dense + BM25 (RRF k=60)"]:::agent
-        
-        Hybrid <-->|Filtered Query| PGChunks
-        
-        Rerank["Cohere Cross-Encoder<br/>(rerank-v3.5: top-15 -> top-5)"]:::agent
-        Hybrid -->|Top-15 Candidates| Rerank
-        
-        Grading["Concurrent Relevance Grader<br/>(asyncio.gather / Gemini Flash)"]:::agent
-        Rerank -->|Top-5 Chunks| Grading
-        
-        RelCheck{"Any Chunk<br/>Score >= 0.5?"}
-        Grading --> RelCheck
-        
-        Fallback["Safe Fallback Node<br/>('Insufficient documentation')"]:::ext
-        RelCheck -->|No| Fallback
-        
-        Generate["Grounded Answer Generation<br/>(Gemini 3.5 Flash-Lite)"]:::agent
-        RelCheck -->|Yes| Generate
-        
-        Faithful{"Faithfulness Guard<br/>Self-Reflection Audit"}:::agent
-        Generate --> Faithful
-        
-        Faithful -->|Pass| FinalOut["Stream Response (SSE)<br/>+ Populate Caches"]:::input
-        Faithful -->|Hallucination Detected| Fallback
+    subgraph OPS ["4. Observability & Gated Cloud Run CD"]
+        Obs["Langfuse OTel Traces + Cost<br/>&amp; Cloud Run JSON Logs"]:::ops
+        CICD["GitHub Actions<br/>Lint + 75 Tests + Eval Gate &rarr; Cloud Run"]:::ops
+        UI -.-> Obs
     end
-
-    FinalOut -.->|Write-through Cache| PGCache
-    FinalOut --> Streamlit["Streamlit Web UI<br/>(Clean Prose + Sources Panel)"]:::input
-    FinalOut -.-> Langfuse["Langfuse v5 Cloud<br/>(Distributed OTel Traces)"]:::ext
 ```
 
 ---
 
-## Quick Start & Local Execution
+## Layer-by-Layer Breakdown
 
-### 1-Click Launch (Windows)
-Run `start.bat` or launch in PowerShell:
-```powershell
-.\start.ps1
+### Layer 1: Ingestion & Sync Pipeline
+Keeps the knowledge base synchronized with Google Drive and local uploads without redundant re-embedding.
+
+```mermaid
+flowchart LR
+    Src["Google Drive / File Upload"] --> Parsers["Format Parsers<br/>(PDF pages, DOCX XML, CSV, MD)"]
+    Parsers --> Diff{"Modified Since<br/>Last Sync?"}
+    Diff -->|"No"| Skip["Skip File<br/>(0 Embedding Calls)"]
+    Diff -->|"Yes"| Chunker["Semantic Markdown Chunker<br/>(512 tok, 50 overlap)"]
+    Chunker --> CtxEmb["Contextual Embedder<br/>(Title + Section + Content &rarr; 768d)"]
+    CtxEmb --> Upsert["Upsert Chunks + ACLs<br/>&amp; Evict Stale Cache"]
 ```
-The launcher automatically verifies/launches Docker Desktop, provisions PostgreSQL (`pgvector`) & the FastAPI backend, probes health endpoints, and opens `http://localhost:8501` in your browser.
 
-### Full Stack via Docker Compose (Cross-Platform)
+- **Incremental & Webhook Sync ([sync_manager.py](backend/ingestion/sync_manager.py)):** Compares `last_modified` timestamps to skip unchanged files, removes trashed/unshared Drive docs, and supports real-time Drive push webhooks (`POST /api/v1/sync/webhook`).
+- **Contextual Embeddings ([embedder.py](backend/ingestion/embedder.py)):** Prepends `doc_title` and `section_header` to each chunk before embedding with `models/gemini-embedding-001` (`768` dimensions), preventing section-level chunks from losing document identity.
+- **Multi-Format Upload (`POST /api/v1/sync/upload`):** Ingests `.pdf`, `.docx`, `.md`, `.txt`, and `.csv` directly from the UI with page/section citation metadata.
+
+---
+
+### Layer 2: Hybrid Storage & Two-Tier Caching
+Eliminates single-point database lock-in while cutting repeat query latency by 95%+.
+
+```mermaid
+flowchart TD
+    Query["Incoming Query"] --> T1{"Tier-1: Canonical<br/>SHA-256 Hash"}
+    T1 -->|"Hit (&lt; 5ms)"| Out["Stream Cached Answer<br/>($0.00 LLM Cost)"]
+    T1 -->|"Miss"| T2{"Tier-2: Semantic<br/>Cosine Distance &le; 0.16"}
+    T2 -->|"Hit (~400ms)"| Out
+    T2 -->|"Miss"| Pipeline["Run CRAG Pipeline"]
+    Pipeline -->|"Grounded Answer Only"| Store["Write-Through Cache"]
+```
+
+- **Dual Storage Parity ([database.py](backend/services/database.py), [embedded_store.py](backend/services/embedded_store.py)):** Runs on **PostgreSQL 16 (`pgvector` HNSW + GIN FTS)** in Cloud Run/Docker and automatically falls back to **Embedded SQLite FTS5 + NumPy** for zero-dependency local runs.
+- **Two-Tier Query Cache ([cache.py](backend/services/cache.py)):** Normalizes punctuation/prefixes for Tier-1 exact hits and uses `pgvector` cosine distance (`<= 0.16`) for Tier-2 semantic hits—while never caching fallback/error responses ([query.py](backend/api/v1/query.py)).
+- **Document-Level ACLs:** Preserves `allowed_emails` and `allowed_domain` metadata on every chunk and enforces access checks at query time.
+
+---
+
+### Layer 3: Retrieval, Reranking & CRAG Agent
+Combines dense + keyword search, cross-encoder reranking, and fault-tolerant LLM orchestration.
+
+```mermaid
+flowchart LR
+    Q["Search Query"] --> Dense["HNSW Dense Search<br/>(Top 15)"]
+    Q --> Sparse["OR FTS Search<br/>(Title + Header + Body)"]
+    Dense --> RRF["RRF Fusion (k=60)"]
+    Sparse --> RRF
+    RRF --> Cohere["Cohere rerank-v3.5<br/>(Top 5 with Title Context)"]
+    Cohere -->|"Score &ge; 0.35"| Gen["Generate Answer<br/>(Gemini + Circuit Breaker)"]
+    Cohere -->|"Score &lt; 0.35"| Grade["LLM Batch Grader<br/>(1 Call / Rewrite Fallback)"]
+    Grade --> Gen
+```
+
+- **High-Recall Hybrid Search ([hybrid_retriever.py](backend/retrieval/hybrid_retriever.py)):** Fuses HNSW cosine similarity with OR-based full-text search across `doc_title`, `section_header`, and `content` via Reciprocal Rank Fusion (`k=60`).
+- **Cohere Fast-Pass & Corrective Loop ([reranker.py](backend/retrieval/reranker.py), [nodes.py](backend/agent/nodes.py)):** Passes document titles/sections to Cohere `rerank-v3.5`; high-confidence matches (`>= 0.35`) fast-pass directly to generation, cutting latency and LLM calls. Borderline matches trigger batched LLM grading and at most one corrective query rewrite.
+- **Circuit-Breaker Multi-Provider Failover ([nodes.py](backend/agent/nodes.py)):** Uses `models/gemini-3-flash-preview` with a 60s TTL circuit breaker that fails over cleanly to `models/gemini-3.1-flash-lite-preview` and **NVIDIA NIM** (`nvidia/nemotron-3.5-lightning-30b-a3b`), stripping `<think>` reasoning blocks and guarding against empty outputs.
+
+---
+
+### Layer 4: Automated Evaluation Gate & Cloud Run CI/CD
+Every push to `main` is gated by automated tests and RAG quality benchmarks before reaching production.
+
+```mermaid
+flowchart LR
+    Push["Git Push to main"] --> CI["Job 1: lint-and-test<br/>ruff + 75 pytest tests (71% cov)"]
+    CI -->|"Pass"| Eval["Job 2: eval-gate<br/>Dry-Run + Live Golden Dataset"]
+    Eval -->|"Faithfulness &ge; 0.80<br/>Relevance &ge; 0.75<br/>Correctness &ge; 0.75<br/>Guardrails = 100%"| CD["Job 3: deploy-cloud-run<br/>Cloud Build + Cloud Run"]
+    CD --> Smoke["Health Smoke Check<br/>GET /api/v1/query/health"]
+```
+
+- **Strict Quality Gates ([ci.yml](.github/workflows/ci.yml), [run_benchmarks.py](backend/evals/run_benchmarks.py)):** Enforces `ruff` linting, `pytest` with `>= 60%` coverage (`75 passed`, `71%` actual), and RAG benchmarks over [golden_dataset.jsonl](backend/evals/datasets/golden_dataset.jsonl) covering grounded Q&A and out-of-scope refusal guardrails.
+- **Zero-Touch Cloud Run Deployment ([Dockerfile](Dockerfile), [cloud_run.md](deploy/cloud_run.md)):** Builds a slim non-root container (`${PORT:-8000}`), injects secrets from GCP Secret Manager, deploys to **Google Cloud Run**, and verifies `/api/v1/query/health` before completing.
+
+---
+
+### Layer 5: Observability & Minimalist Web UI
+Full-stack visibility from browser SSE telemetry to distributed LLM spans and cloud container logs.
+
+```mermaid
+flowchart LR
+    User["User Browser<br/>(/chat SSE Stream)"] --> API["FastAPI Backend<br/>(RequestLoggingMiddleware)"]
+    API --> Logs["Structured JSON Logs<br/>(Cloud Run Logging)"]
+    API --> Langfuse["Langfuse v5 OTel<br/>(Spans, Tokens, Cost, Scores)"]
+```
+
+- **Langfuse v5 OpenTelemetry Tracing ([graph.py](backend/agent/graph.py)):** Captures per-node latency, prompt/completion token counts, itemized USD cost, and online relevance/faithfulness scores.
+- **Structured Telemetry & UI ([frontend/index.html](frontend/index.html)):** Streams Markdown answers token-by-token over SSE with live stage indicators, expandable source citations, and per-query latency/token/cost badges.
+
+---
+
+## Visual Showcase & Production Proof
+
+> Add screenshots in `docs/images/` and uncomment the image tags below to showcase live production evidence.
+
+### 1. WorkspaceRAG Web UI (Live Q&A, Citations & Telemetry)
+<!-- ![WorkspaceRAG Chat UI](docs/images/ui_chat.png) -->
+*Clean monochrome chat interface displaying grounded Markdown answers, source document cards, and real-time latency/token/cost metrics.*
+
+### 2. Google Cloud Run Observability Logs
+<!-- ![Google Cloud Run Logs](docs/images/cloud_run_logs.png) -->
+*Structured JSON logs in Google Cloud Logging showing request IDs, retrieval counts, Cohere rerank scores, and container health checks.*
+
+### 3. LLM Observability Dashboard (Langfuse)
+<!-- ![Langfuse Observability Dashboard](docs/images/langfuse_dashboard.png) -->
+*End-to-end distributed traces in Langfuse capturing node-level latency, token economics, model failover, and evaluation scores.*
+
+### 4. Automated CI/CD Pipeline (GitHub Actions)
+<!-- ![GitHub Actions CI/CD Workflow](docs/images/github_actions_cicd.png) -->
+*Three-stage gated workflow (`lint-and-test` &rarr; `eval-gate` &rarr; `deploy-cloud-run`) ensuring only verified builds ship to production.*
+
+---
+
+## Tech Stack
+
+| Layer | Technology |
+|---|---|
+| **API & Streaming** | Python 3.11, FastAPI, Uvicorn, Server-Sent Events (SSE) |
+| **Agent Orchestration** | LangGraph (`StateGraph`), Pydantic v2, `pydantic-settings` |
+| **LLMs & Failover** | Google Gemini (`gemini-3-flash-preview`, `gemini-3.1-flash-lite-preview`), NVIDIA NIM (`nemotron-3.5-lightning-30b-a3b`) |
+| **Embeddings & Reranking** | Google `models/gemini-embedding-001` (768d), Cohere `rerank-v3.5` |
+| **Storage & Search** | PostgreSQL 16 (`pgvector` HNSW + GIN FTS), SQLite FTS5 + NumPy (fallback) |
+| **Observability & Evals** | Langfuse v5 OTel, `structlog` JSON logs, custom LLM-as-a-Judge suite |
+| **CI/CD & Cloud** | GitHub Actions, Docker, Google Cloud Build, Google Cloud Run, GCP Secret Manager |
+
+---
+
+## Quick Start
+
 ```bash
-# Launch PostgreSQL (pgvector), FastAPI API, and Streamlit UI
+# 1. Start PostgreSQL (pgvector) + FastAPI API + Web UI
 docker compose up -d
 
-# Follow streaming container logs
-docker compose logs -f
+# 2. Open the Web UI
+# http://localhost:8000/chat
 
-# Tear down containers
-docker compose down
+# 3. Run linter, tests (75 passed, 71% coverage), and eval dry-run
+docker compose exec -T api ruff check backend/
+docker compose exec -T api pytest backend/tests/ --cov=backend --cov-report=term-missing -q
+docker compose exec -T api python backend/evals/run_benchmarks.py --dry-run
 ```
 
-### Standalone Local Development (No Docker Required)
-```bash
-# 1. Install dependencies
-pip install -r requirements.txt
-
-# 2. Run code linter and full test suite (41 tests)
-ruff check backend/ streamlit_app.py
-pytest backend/tests/ -v
-
-# 3. Launch Streamlit interface (auto-activates Offline Demo Mode if Docker is offline)
-streamlit run streamlit_app.py --server.port 8501
-```
-
----
-
-## Production-Grade Architecture & Features
-
-### 1. Two-Tier Semantic Query Caching (`QueryCacheManager`)
-In production environments, repeated or slightly rephrased questions represent up to 40% of traffic. Running LLMs and dense embeddings for identical queries drives unnecessary API costs and introduces high latency.
-- **Tier 1 — Canonical Exact Match (< 2ms, 0 API Calls)**:
-  Applies query canonicalization: strips punctuation, articles (`a`, `an`, `the`), and conversational prefixes (`what is`, `can you explain`, `tell me about`). Queries like `"What is a transformer?"` and `"what is transformer?"` canonicalize to `"transformer"` and resolve instantaneously from PostgreSQL via a B-tree indexed SHA-256 hash.
-- **Tier 2 — Semantic Vector Match (~400ms, Cosine Distance < 0.16)**:
-  Queries with varied syntax (e.g., `"Explain the transformer model"`) query `rag_query_cache` using `pgvector`'s cosine distance operator (`<=>`). Matching queries ($\ge 84\%$ cosine similarity) bypass the retriever and LLM generation completely.
-- **Automated Cache Invalidation**:
-  When documents in Google Drive are updated or synced, the cache is automatically invalidated to prevent serving stale information.
-
-### 2. Document-Level Access Control (ACL) Enforcement
-Enterprise data requires strict multi-tenant boundary isolation.
-- Every chunk stored in PostgreSQL retains ownership and access metadata (`allowed_emails` and `allowed_domain`).
-- Access checks are enforced **at the database query layer**:
-  ```sql
-  WHERE ($1 = ANY(allowed_emails) OR allowed_domain = '*' OR allowed_domain = $2)
-  ```
-- Users cannot retrieve, rerank, or synthesize answers from documents they do not have explicit Google Workspace permissions to read.
-
-### 3. Hybrid Search with Reciprocal Rank Fusion (RRF)
-Vector-only search frequently misses exact terms (product names, error codes, specific acronyms), while keyword-only search lacks semantic comprehension.
-- **Dense Vector Search**: 768-dimensional embeddings generated with `models/gemini-embedding-001`, indexed with pgvector `ivfflat`.
-- **Sparse BM25 Search**: PostgreSQL `pg_trgm` full-text search index over chunk content.
-- **RRF Reciprocal Rank Fusion**: Combines ranks from both retrievers using $RRF(d) = \sum \frac{1}{60 + r(d)}$, ensuring robust recall across keyword and semantic queries.
-
-### 4. Cohere Cross-Encoder Reranking
-Dense retrieval returns top-15 candidate chunks. A bi-encoder matches queries to documents independently; Cohere's `rerank-v3.5` cross-encoder evaluates the query and document chunk simultaneously, accurately scoring contextual relevance and filtering noise down to the top-5 highest-signal chunks.
-
-### 5. Corrective RAG (CRAG) with LangGraph
-Instead of blind retrieval-to-generation, the agent follows a self-correcting state machine:
-- **Batched Relevance Grading & Multi-Provider Failover**: Evaluates all candidate chunks in a single batched Gemini call (reducing API calls by 80%), with automatic failover to a lightweight Gemini fallback (`gemini-2.0-flash-lite`) and **NVIDIA NIM** (`nvidia/nemotron-3.5-lightning-30b-a3b`).
-- **Adaptive Fallback**: If retrieved documents fail the relevance threshold, the pipeline automatically routes to a safe fallback rather than hallucinating an answer.
-- **Automated Faithfulness Verifier**: A dedicated post-generation guardrail verifies that every factual claim in the generated answer is directly grounded in the source text before releasing it to the user.
-
-### 6. Distributed Observability, Tracing & Token Economics (Langfuse)
-Every query execution creates a distributed trace in Langfuse capturing:
-- Input question and authenticated user identity.
-- Exact latency breakdown per node (retrieval, reranking, grading, generation).
-- Granular token economics (`usage_metadata` from Gemini prompt/candidate tokens) and itemized USD pricing.
-- Child generation spans enabling automated cost curves and usage analytics in Langfuse Cloud.
-- Retrieval precision, relevance scores, and faithfulness evaluation results.
-
-### 7. Clean, Minimalist Streamlit Interface
-- **White Background Theme**: Clean, distraction-free styling designed for enterprise readability.
-- **Fixed Document Memory Inspector**: Anchored sidebar displays currently loaded documents, indexed chunk counts, and direct links to Google Drive.
-- **Interactive Drag-and-Drop Uploader**: Index local `.pdf`, `.docx`, `.md`, and `.txt` files directly without needing GCP credentials.
-- **Live Telemetry Badges**: Displays execution latency, token counts, and itemized USD query costs (as well as tokens and dollars saved on cache hits).
-- **Text & Citation Cleaning Engine**: Removes repetitive inline bracket clutter (`[Doc: ..., §—]`) and converts raw LaTeX artifacts into readable prose, grouping verified sources cleanly in an expandable container.
-- **Minimal Visual Feedback**: Subtle pulsing loading animation provides immediate visual feedback while the knowledge base is searched.
-
-### 8. Multi-Format Ingestion & Direct Document Ingestion
-- **PDF Page Citations**: Extracts PDF text using `pypdf` with injected `## Page N` section headers, allowing the RAG agent to cite exact page numbers in responses.
-- **Word (`.docx`) XML Parser**: Zero-dependency standard library OpenXML extraction from `word/document.xml` parsing paragraphs with complete fidelity.
-- **Direct Upload API (`POST /api/v1/sync/upload`)**: Enables instant indexing of local documents via multipart form uploads without requiring a Google Service Account.
-- **Offline Demo Mode Parity**: Automatically parses uploaded documents into memory when running offline, enabling immediate query retrieval, page citations, and cost tracking.
-
-### 9. Multi-Turn Conversational Memory & Query Condensation
-- **Antecedent & Pronoun Resolution**: When users ask conversational follow-up questions (e.g., *"Can it be used for an ergonomic desk chair?"*), the agent automatically reformulates the question into a standalone search query preserving nouns and entities.
-- **Conversational Context Injection**: The LLM prompt maintains prior dialogue history under `### Prior Conversation`, generating answers that flow naturally across multiple turns while remaining strictly grounded in retrieved citations.
-- **Typed Schema**: Supported end-to-end via `ChatMessage` models in FastAPI and LangGraph `RAGState`.
-
-### 10. Automated LLM Evals Pipeline & Continuous Benchmarks
-- **Two-Tier Quality Gating**: Separates fast, deterministic, zero-cost CI unit tests (`pytest backend/tests/` running 54 tests in ~11s on every PR) from continuous live LLM evaluations.
-- **Golden Ground-Truth Benchmark (`golden_dataset.jsonl`)**: Multi-domain evaluation set spanning corporate policies, engineering standards, security protocols, and out-of-domain safe fallback defenses (*"What is the capital of Mars?"*).
-- **Automated Metric Suite (`run_benchmarks.py`)**: Computes **Faithfulness** ($\ge 80\%$) and **Answer Relevance** ($\ge 75\%$), pushes scores to **Langfuse**, and gates builds on regression.
-- **Nightly CI/CD Runner (`.github/workflows/evals-nightly.yml`)**: Automated nightly workflow with PostgreSQL 16 + `pgvector` and Redis service containers.
-- **Interactive UI Dashboard & CI Gating**: Embedded "Benchmark Evaluations" tab in the Web UI (`frontend/index.html`) displaying real-time metric scoreboards, full-context LLM-as-a-Judge scoring, latency tracking, and query drill-downs—gated via `ENABLE_LIVE_EVALS_UI` for production safety.
-
-### 11. Zero-Dependency Embedded Local Store & Universal Two-Tier Caching
-- **Dual-Store Polyglot Abstraction**: The backend runs against **PostgreSQL 16 (`pgvector`)** in Docker/production and automatically falls back to an **Embedded Vector Store (SQLite FTS5 + NumPy)** on local machines without Docker.
-- **Embedded Hybrid Search**: Combines SQLite FTS5 BM25 text search with NumPy vector cosine similarity and Reciprocal Rank Fusion ($k=60$).
-- **Full Parity Two-Tier Caching**: Persists exact SHA-256 canonical matches (<2ms) and semantic vector matches ($\le 0.16$ distance) locally, with cascade cache invalidation on file uploads.
-- **Instant Local Boot**: Enables running `python -m uvicorn backend.main:app` out-of-the-box with zero Docker or cloud database setup.
-
-### 12. Metadata-Filtered Self-Querying & Predicate Pushdown
-- **Natural Language Filter Extraction**: In `intent_route_node`, the query parser identifies format constraints (`pdf`, `csv`, `excel`, `word`, `google doc`) and scopes them into structured filter objects (`filters={"mime_type": "application/pdf"}`).
-- **SQL & FTS5 Predicate Pushdown**: Pushes metadata filters directly down into the database (`WHERE d.mime_type = $X`) before vector distance computation and BM25 rank calculations across both PostgreSQL and SQLite stores.
-- **High-Precision Retrieval**: Prevents irrelevant document types from crowding the top-$k$ retrieval candidate set.
-
-### 13. Event-Driven Real-Time Sync via Google Drive Webhooks
-- **Real-Time Push Notifications**: Receives Google Drive Changes API webhooks (`POST /api/v1/sync/webhook`) upon file creation, modification, or trashing (`change`, `add`, `trash`).
-- **Subscription Handshake Protocol**: Handles the initial channel registration verification (`X-Goog-Resource-State: sync`), returning HTTP 200 without redundant re-indexing.
-- **Event-Driven Cache Eviction**: Triggers background incremental sync and automatically evicts superseded answers from the two-tier cache within milliseconds.
-- **API Quota Savings**: Eliminates periodic polling loops, reducing Google Drive API consumption by 90%+.
-
----
-
-## Technical Specifications
-
-| Component | Technology | Configuration / Model |
-|---|---|---|
-| **LLM Inference** | Google Gemini API | `gemini-2.0-flash` / `gemini-3.5-flash-lite` |
-| **Embeddings** | Google Gemini Embedding | `models/gemini-embedding-001` (768-dim) |
-| **Vector Database (Cloud/Prod)** | PostgreSQL 16 + pgvector | `ivfflat` (cosine distance `<=>`), `pg_trgm` GIN index |
-| **Vector Database (Local/Edge)** | SQLite FTS5 + NumPy | Single-file (`embedded_rag.db`) BM25 + float32 cosine vector search |
-| **Reranking** | Cohere API | `rerank-v3.5` (top-15 to top-5) |
-| **Orchestration** | LangGraph & LangChain Core | StateGraph state machine with conditional routing |
-| **Backend API** | FastAPI + Uvicorn | Async ASGI server, Server-Sent Events (SSE) streaming |
-| **Database Client** | `asyncpg` / `sqlite3` | Native asynchronous pool + embedded thread-safe store |
-| **Observability** | Langfuse | Full tracing of spans, latency, token usage, and evals |
-| **Frontend UI** | HTML/JS + Tailwind (`frontend/index.html`) | Minimal single-file UI with thinking/retrieving indicator and real-time SSE streaming |
-
----
-
-## Enterprise Metrics & Impact
-
-- **Latency Optimization**: Cached queries return in **< 5ms** (exact) and **~400ms** (semantic), representing a **95%+ reduction in latency** compared to standard multi-step RAG pipelines.
-- **API Cost Reduction**: Caching eliminates redundant LLM generation and dense embedding API calls for frequent organizational queries.
-- **Zero Hallucination Guarantee**: Dual-guard verification (pre-generation relevance grading + post-generation faithfulness check) prevents ungrounded answers.
-- **Security Compliance**: Per-user Google Workspace permission validation ensures complete data segregation in multi-user enterprise deployments.
+For Google Cloud Run and GitHub Actions setup, see [deploy/cloud_run.md](deploy/cloud_run.md).
