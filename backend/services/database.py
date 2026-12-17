@@ -56,10 +56,12 @@ CREATE TABLE IF NOT EXISTS document_chunks (
 );
 
 CREATE INDEX IF NOT EXISTS idx_chunks_embedding
-    ON document_chunks USING ivfflat (embedding vector_cosine_ops) WITH (lists = 100);
+    ON document_chunks USING hnsw (embedding vector_cosine_ops);
 
 CREATE INDEX IF NOT EXISTS idx_chunks_fts
-    ON document_chunks USING gin(to_tsvector('english', content));
+    ON document_chunks USING gin(
+        to_tsvector('english', coalesce(doc_title, '') || ' ' || coalesce(section_header, '') || ' ' || content)
+    );
 
 CREATE INDEX IF NOT EXISTS idx_chunks_doc_id
     ON document_chunks(doc_id);
@@ -159,6 +161,15 @@ async def run_migrations(pool: asyncpg.Pool) -> None:
         await conn.execute("SELECT pg_advisory_lock(71423891);")
         try:
             await conn.execute(_MIGRATION_SQL)
+            # Upgrade legacy ivfflat index (low recall on small corpora) to HNSW.
+            idx_def = await conn.fetchval(
+                "SELECT indexdef FROM pg_indexes WHERE tablename = 'document_chunks' AND indexname = 'idx_chunks_embedding';"
+            )
+            if idx_def and "ivfflat" in idx_def.lower():
+                await conn.execute("DROP INDEX IF EXISTS idx_chunks_embedding;")
+                await conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_chunks_embedding ON document_chunks USING hnsw (embedding vector_cosine_ops);"
+                )
         finally:
             await conn.execute("SELECT pg_advisory_unlock(71423891);")
     logger.info("migrations_complete")
@@ -335,9 +346,11 @@ class PostgresVectorStore:
         doc_ids: list[str] | None = None,
         filters: dict[str, Any] | None = None,
     ) -> list[DocumentChunk]:
+        ts_doc = "to_tsvector('english', coalesce(c.doc_title, '') || ' ' || coalesce(c.section_header, '') || ' ' || c.content)"
+        ts_query = "nullif(replace(plainto_tsquery('english', $2)::text, ' & ', ' | '), '')::tsquery"
         where_clauses = [
             "(c.allowed_emails @> ARRAY[$1]::text[] OR c.allowed_domain IS NOT NULL)",
-            "to_tsvector('english', c.content) @@ plainto_tsquery('english', $2)",
+            f"{ts_doc} @@ {ts_query}",
         ]
         params: list[Any] = [user_email, query, top_k]
         if doc_ids:
@@ -360,7 +373,7 @@ class PostgresVectorStore:
                    c.embedding, c.created_at, c.updated_at
             FROM document_chunks c {join_docs}
             WHERE {" AND ".join(where_clauses)}
-            ORDER BY ts_rank(to_tsvector('english', c.content), plainto_tsquery('english', $2)) DESC LIMIT $3
+            ORDER BY ts_rank({ts_doc}, {ts_query}) DESC LIMIT $3
         """
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(sql, *params)

@@ -79,7 +79,12 @@ class CohereReranker:
             top_n=top_n,
         )
 
-        documents = [chunk.content for chunk in chunks]
+        documents = [
+            f"{chunk.doc_title} — {chunk.section_header}\n{chunk.content}"
+            if chunk.section_header
+            else f"{chunk.doc_title}\n{chunk.content}"
+            for chunk in chunks
+        ]
 
         try:
             response = await self._client.rerank(
@@ -103,7 +108,10 @@ class CohereReranker:
         )
 
         reranked_chunks: list[DocumentChunk] = [
-            chunks[result.index] for result in reranked_results
+            chunks[result.index].model_copy(
+                update={"rerank_score": float(result.relevance_score)}
+            )
+            for result in reranked_results
         ]
 
         self._log.info(

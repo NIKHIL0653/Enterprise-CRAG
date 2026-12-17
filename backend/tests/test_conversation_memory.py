@@ -253,11 +253,14 @@ async def test_workspace_rag_graph_build_and_run() -> None:
     )
     graph.build_graph()
 
-    state = await graph.run(
-        question="What is the home office stipend?",
-        user_email="alice@acme.com",
-        session_id="sess-1",
-    )
+    from unittest.mock import patch
+
+    with patch("backend.agent.nodes.settings.FAITHFULNESS_CHECK_ENABLED", True):
+        state = await graph.run(
+            question="What is the home office stipend?",
+            user_email="alice@acme.com",
+            session_id="sess-1",
+        )
     assert state["is_relevant"] is True
     assert state["is_faithful"] is True
     assert "$1,500" in state["answer"]

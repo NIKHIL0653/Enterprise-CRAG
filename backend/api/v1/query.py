@@ -186,7 +186,15 @@ async def _stream_rag_response(
     total_tokens = token_usage.get("total_tokens", 0)
     cost_usd = token_usage.get("total_cost_usd", 0.0)
 
-    if cache_manager and answer:
+    from backend.agent.nodes import _SAFE_ANSWER
+
+    is_cacheable = (
+        bool(answer)
+        and answer != _SAFE_ANSWER
+        and bool(final_state.get("is_relevant", True))
+        and bool(final_state.get("is_faithful", True))
+    )
+    if cache_manager and is_cacheable:
         asyncio.create_task(
             cache_manager.store(
                 question=body.question,

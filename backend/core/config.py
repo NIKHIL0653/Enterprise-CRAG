@@ -104,8 +104,8 @@ class Settings(BaseSettings):
     # LLM / Embeddings                                                      #
     # ------------------------------------------------------------------ #
     GEMINI_API_KEY: str = Field(..., description="Google Gemini API key.")
-    GEMINI_MODEL: str = "gemini-2.0-flash"
-    GEMINI_FALLBACK_MODEL: str = "gemini-2.0-flash-lite"
+    GEMINI_MODEL: str = "models/gemini-3-flash-preview"
+    GEMINI_FALLBACK_MODEL: str = "models/gemini-3.1-flash-lite-preview"
     GEMINI_EMBEDDING_MODEL: str = "models/text-embedding-004"
     EMBEDDING_DIMENSION: int = 768
 
@@ -132,6 +132,8 @@ class Settings(BaseSettings):
     TOP_K_RERANK: int = 5
     RRF_K: int = 60
     RELEVANCE_THRESHOLD: float = 0.5
+    COHERE_FAST_PASS_THRESHOLD: float = 0.35
+    FAITHFULNESS_CHECK_ENABLED: bool = True
 
     # ------------------------------------------------------------------ #
     # Cohere                                                                #

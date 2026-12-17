@@ -187,9 +187,11 @@ class HybridRetriever:
         Raises:
             RetrievalError: On any database-level error.
         """
+        ts_doc = "to_tsvector('english', coalesce(c.doc_title, '') || ' ' || coalesce(c.section_header, '') || ' ' || c.content)"
+        ts_query = "nullif(replace(plainto_tsquery('english', $2)::text, ' & ', ' | '), '')::tsquery"
         where_clauses = [
             "(c.allowed_emails @> ARRAY[$1]::text[] OR c.allowed_domain IS NOT NULL)",
-            "to_tsvector('english', c.content) @@ plainto_tsquery('english', $2)",
+            f"{ts_doc} @@ {ts_query}",
         ]
         params: list[Any] = [user_email, query, top_k]
 
@@ -221,7 +223,7 @@ class HybridRetriever:
             {join_docs}
             WHERE {where_stmt}
             ORDER BY
-                ts_rank(to_tsvector('english', c.content), plainto_tsquery('english', $2)) DESC
+                ts_rank({ts_doc}, {ts_query}) DESC
             LIMIT $3
         """
         try:

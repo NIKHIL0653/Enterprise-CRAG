@@ -122,7 +122,12 @@ class GeminiEmbedder:
             batch_log = log.bind(batch_start=batch_start, batch_size=len(batch))
             batch_log.debug("Embedding batch")
 
-            contents = [c.content for c in batch]
+            contents = [
+                f"{c.doc_title} | {c.section_header}\n{c.content}"
+                if c.section_header
+                else f"{c.doc_title}\n{c.content}"
+                for c in batch
+            ]
 
             try:
                 response: Any = await asyncio.to_thread(

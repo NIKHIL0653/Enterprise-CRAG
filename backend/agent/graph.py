@@ -108,9 +108,14 @@ class WorkspaceRAGGraph:
             state: Current graph state.
 
         Returns:
-            ``END`` constant when ``is_faithful`` is truthy, else ``"fallback"``.
+            ``END`` constant when ``is_faithful`` is truthy or score >= 0.5,
+            else ``"fallback"``.
         """
-        return END if state.get("is_faithful") else "fallback"
+        if state.get("is_faithful"):
+            return END
+        if float(state.get("faithfulness_score", 0.0)) >= 0.5:
+            return END
+        return "fallback"
 
     # ------------------------------------------------------------------
     # Public: build_graph

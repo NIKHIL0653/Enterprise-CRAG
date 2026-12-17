@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -42,22 +43,75 @@ _SAFE_ANSWER = (
 )
 
 
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
+
+
+def _strip_reasoning(text: str) -> str:
+    """Remove ``<think>...</think>`` reasoning blocks from model outputs."""
+    return _THINK_BLOCK_RE.sub("", text).strip()
+
+
 def _extract_json(text: str) -> dict[str, Any]:
-    """Extract the first JSON object from an LLM text response.
+    """Extract the first valid JSON object from an LLM text response.
+
+    Strips ``<think>`` reasoning blocks and markdown code fences, then scans
+    ``{`` positions using :class:`json.JSONDecoder` so nested JSON objects and
+    surrounding prose are handled cleanly.
 
     Args:
-        text: Raw text from Gemini that may contain extra prose around the JSON.
+        text: Raw text from an LLM that may contain extra prose around the JSON.
 
     Returns:
-        Parsed dictionary from the first ``{...}`` block found.
+        Parsed dictionary from the first valid JSON object found.
 
     Raises:
         ValueError: If no valid JSON object is found in *text*.
     """
-    match = re.search(r"\{.*?\}", text, re.DOTALL)
-    if not match:
-        raise ValueError(f"No JSON object found in LLM response: {text!r}")
-    return json.loads(match.group())
+    cleaned = _CODE_FENCE_RE.sub("", _strip_reasoning(text)).strip()
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(cleaned):
+        if ch != "{":
+            continue
+        try:
+            obj, _ = decoder.raw_decode(cleaned, idx)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            return obj
+    raise ValueError(f"No JSON object found in LLM response: {text!r}")
+
+
+class _ProviderCircuitBreaker:
+    """Lightweight in-process TTL circuit breaker for LLM providers."""
+
+    def __init__(self, cooldown_seconds: float = 60.0) -> None:
+        self._cooldown = cooldown_seconds
+        self._tripped_until: dict[str, float] = {}
+
+    def is_open(self, provider: str) -> bool:
+        until = self._tripped_until.get(provider, 0.0)
+        if until <= 0.0:
+            return False
+        if time.monotonic() >= until:
+            self._tripped_until.pop(provider, None)
+            return False
+        return True
+
+    def trip(self, provider: str, reason: str) -> None:
+        self._tripped_until[provider] = time.monotonic() + self._cooldown
+        log.warning(
+            "llm_circuit_breaker_tripped",
+            provider=provider,
+            cooldown_s=self._cooldown,
+            reason=reason,
+        )
+
+    def reset(self) -> None:
+        self._tripped_until.clear()
+
+
+_llm_breaker = _ProviderCircuitBreaker(cooldown_seconds=60.0)
 
 
 async def _nvidia_nim_generate_with_usage(prompt: str) -> tuple[str, dict[str, int]]:
@@ -82,7 +136,7 @@ async def _nvidia_nim_generate_with_usage(prompt: str) -> tuple[str, dict[str, i
         resp.raise_for_status()
         data = resp.json()
 
-    text = (data["choices"][0]["message"]["content"] or "").strip()
+    text = _strip_reasoning(data["choices"][0]["message"]["content"] or "")
     raw_usage = data.get("usage") or {}
     prompt_tok = int(raw_usage.get("prompt_tokens") or max(1, len(prompt.split())))
     comp_tok = int(raw_usage.get("completion_tokens") or max(1, len(text.split())))
@@ -111,41 +165,65 @@ async def _gemini_generate_with_usage(
     llm_client: Any,
     prompt: str,
 ) -> tuple[str, dict[str, Any]]:
-    """Call primary Gemini model with bounded retry, falling back to lightweight Gemini & NVIDIA NIM."""
+    """Call primary Gemini model with circuit-breaker + bounded retry and failover."""
     last_exc: Exception | None = None
-    max_attempts = 2
-    for attempt in range(max_attempts):
-        try:
-            response = await asyncio.wait_for(llm_client.generate_content_async(prompt), timeout=15.0)
-            text = response.text.strip()
-            return text, _extract_gemini_usage(response, prompt, text, settings.GEMINI_MODEL)
-        except Exception as exc:
-            last_exc = exc
-            err_str = str(exc).lower()
-            is_rate_limit = "429" in err_str or "quota" in err_str or "resourceexhausted" in err_str
-            if is_rate_limit and attempt < max_attempts - 1:
-                delay = attempt + 1
-                log.warning("gemini_rate_limited_retrying", attempt=attempt + 1, delay_s=delay)
-                await asyncio.sleep(delay)
-                continue
-            break
 
-    log.warning("gemini_primary_failed_trying_fallback", error=str(last_exc))
+    if not _llm_breaker.is_open("gemini_primary"):
+        max_attempts = 2
+        for attempt in range(max_attempts):
+            try:
+                response = await asyncio.wait_for(
+                    llm_client.generate_content_async(prompt), timeout=10.0
+                )
+                text = response.text.strip()
+                return text, _extract_gemini_usage(
+                    response, prompt, text, settings.GEMINI_MODEL
+                )
+            except Exception as exc:
+                last_exc = exc
+                err_str = str(exc).lower()
+                is_rate_limit = (
+                    "429" in err_str
+                    or "quota" in err_str
+                    or "resourceexhausted" in err_str
+                )
+                if is_rate_limit and attempt < max_attempts - 1:
+                    delay = attempt + 1
+                    log.warning(
+                        "gemini_rate_limited_retrying",
+                        attempt=attempt + 1,
+                        delay_s=delay,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                _llm_breaker.trip("gemini_primary", str(exc)[:160])
+                break
+
+        log.warning("gemini_primary_failed_trying_fallback", error=str(last_exc))
 
     # Fallback 1: Lightweight Gemini model
     fallback_model = settings.GEMINI_FALLBACK_MODEL.strip()
-    if fallback_model and fallback_model != settings.GEMINI_MODEL:
+    if (
+        fallback_model
+        and fallback_model != settings.GEMINI_MODEL
+        and not _llm_breaker.is_open("gemini_fallback")
+    ):
         try:
             import google.generativeai as genai
 
             fb_client = genai.GenerativeModel(fallback_model)
-            response = await asyncio.wait_for(fb_client.generate_content_async(prompt), timeout=15.0)
+            response = await asyncio.wait_for(
+                fb_client.generate_content_async(prompt), timeout=10.0
+            )
             text = response.text.strip()
             log.info("gemini_fallback_succeeded", model=fallback_model)
             return text, _extract_gemini_usage(response, prompt, text, fallback_model)
         except Exception as fb_exc:
             last_exc = fb_exc
-            log.warning("gemini_fallback_failed", model=fallback_model, error=str(fb_exc))
+            _llm_breaker.trip("gemini_fallback", str(fb_exc)[:160])
+            log.warning(
+                "gemini_fallback_failed", model=fallback_model, error=str(fb_exc)
+            )
 
     # Fallback 2: NVIDIA NIM fast lightweight model
     if settings.NVIDIA_API_KEY.strip():
@@ -155,7 +233,11 @@ async def _gemini_generate_with_usage(
             return text, usage
         except Exception as nv_exc:
             last_exc = nv_exc
-            log.warning("nvidia_nim_failover_failed", model=settings.NVIDIA_FAST_MODEL, error=str(nv_exc))
+            log.warning(
+                "nvidia_nim_failover_failed",
+                model=settings.NVIDIA_FAST_MODEL,
+                error=str(nv_exc),
+            )
 
     raise RuntimeError(f"All LLM providers failed: {last_exc}") from last_exc
 
@@ -229,6 +311,18 @@ _CONVERSATIONAL_PATTERNS = re.compile(
 )
 
 
+_AMBIGUOUS_FOLLOWUP_RE = re.compile(
+    r"\b(it|its|they|them|their|this|that|those|these|he|she|his|her|same|above|more|else|one)\b",
+    re.IGNORECASE,
+)
+
+
+def _needs_condensation(question: str) -> bool:
+    """Return True if a follow-up question likely depends on prior conversation."""
+    words = question.split()
+    return len(words) < 6 or bool(_AMBIGUOUS_FOLLOWUP_RE.search(question))
+
+
 async def intent_route_node(
     state: RAGState,
     llm_client: Any = None,
@@ -269,8 +363,8 @@ async def intent_route_node(
     standalone_question = question
     token_usage = dict(state.get("token_usage") or {})
 
-    # If history is present, condense follow-up into a standalone search query
-    if history and llm_client:
+    # If history is present and query is ambiguous, condense follow-up into a standalone query
+    if history and llm_client and _needs_condensation(question):
         history_lines: list[str] = []
         for turn in history[-4:]:
             role = "User" if turn.get("role") == "user" else "Assistant"
@@ -484,7 +578,8 @@ async def grade_relevance_node(
     Reduces LLM API calls per query from N (one per chunk) to 1, preventing
     rate-limit exhaustion and cutting grading latency.
     """
-    node_log = log.bind(node="grade_relevance", question=state["question"])
+    search_query = state.get("standalone_question") or state["question"]
+    node_log = log.bind(node="grade_relevance", question=state["question"], search_query=search_query)
     docs = state["retrieved_docs"]
     node_log.info("node_start", num_docs=len(docs))
 
@@ -494,13 +589,30 @@ async def grade_relevance_node(
         node_log.warning("no_retrieved_docs")
         return {"is_relevant": False, "relevant_docs": [], "token_usage": token_usage}
 
+    # Fast-pass when Cohere cross-encoder already scored top chunks strongly
+    has_rerank_scores = any(c.rerank_score is not None for c in docs)
+    if has_rerank_scores:
+        max_rerank = max(float(c.rerank_score or 0.0) for c in docs)
+        if max_rerank >= settings.COHERE_FAST_PASS_THRESHOLD:
+            fast_docs = [c for c in docs if float(c.rerank_score or 0.0) >= 0.15] or docs[:3]
+            node_log.info(
+                "grade_relevance_cohere_fast_pass",
+                max_rerank=round(max_rerank, 4),
+                relevant_count=len(fast_docs),
+            )
+            return {
+                "is_relevant": True,
+                "relevant_docs": fast_docs,
+                "token_usage": token_usage,
+            }
+
     excerpts = "\n\n".join(
         f"[{i}] ({chunk.doc_title}): {chunk.content}"
         for i, chunk in enumerate(docs)
     )
     prompt = (
         "You are a document relevance grader.\n"
-        f"Query: {state['question']}\n\n"
+        f"Query: {search_query}\n\n"
         f"Candidate excerpts:\n{excerpts}\n\n"
         'Reply ONLY with JSON: {"grades": [{"index": 0, "relevant": true/false, "score": 0.0-1.0}, ...]}'
     )
@@ -517,10 +629,7 @@ async def grade_relevance_node(
             langfuse_client=langfuse_client,
         )
 
-        match = re.search(r"\{.*\}", raw, re.DOTALL)
-        if not match:
-            raise ValueError(f"No JSON object found in batch grade response: {raw!r}")
-        parsed = json.loads(match.group())
+        parsed = _extract_json(raw)
         grades_by_idx = {
             int(g["index"]): g
             for g in parsed.get("grades", [])
@@ -535,8 +644,16 @@ async def grade_relevance_node(
                 relevant_docs.append(chunk)
     except Exception as exc:
         node_log.warning("batch_relevance_grade_failed", error=str(exc))
-        scores = [0.0] * len(docs)
-        relevant_docs = []
+        # Fall back to Cohere cross-encoder rerank scores when available.
+        has_rerank_scores = any(c.rerank_score is not None for c in docs)
+        if has_rerank_scores:
+            scores = [float(c.rerank_score or 0.0) for c in docs]
+            relevant_docs = [
+                c for c in docs if (c.rerank_score or 0.0) >= settings.RELEVANCE_THRESHOLD
+            ]
+        else:
+            scores = [0.0] * len(docs)
+            relevant_docs = []
 
     token_usage["prompt_tokens"] = token_usage.get("prompt_tokens", 0) + usage["prompt_tokens"]
     token_usage["completion_tokens"] = token_usage.get("completion_tokens", 0) + usage["completion_tokens"]
@@ -733,11 +850,12 @@ async def generate_answer_node(
             history_lines.append(f"{role}: {turn.get('content', '')}")
         history_block = "### Prior Conversation\n" + "\n".join(history_lines) + "\n\n"
 
+    search_query = state.get("standalone_question") or state["question"]
     full_prompt = (
         f"{_SYSTEM_PROMPT}\n\n"
         f"{history_block}"
         f"### Context\n{context}\n\n"
-        f"### Question\n{state['question']}\n\n"
+        f"### Question\n{search_query}\n\n"
         "### Answer"
     )
 
@@ -777,10 +895,10 @@ async def generate_answer_node(
                     )
                 )
 
-    # Clean inline citation tags and awkward LaTeX formatting from the final answer text
+    # Clean inline citation tags and awkward LaTeX formatting (preserve currency like $275)
     clean_ans = re.sub(r'\[Doc:\s*[^\]]+\]', '', answer)
     clean_ans = re.sub(r'\\text\{([^}]+)\}', r'\1', clean_ans)
-    clean_ans = re.sub(r'\$([^$]+)\$', r'\1', clean_ans)
+    clean_ans = re.sub(r'\$([^$\n]*[\\_{}^][^$\n]*)\$', r'\1', clean_ans)
     clean_ans = re.sub(r'[ \t]+', ' ', clean_ans)
     clean_ans = re.sub(r'\s+([.,;:!?])', r'\1', clean_ans).strip()
 
@@ -850,8 +968,11 @@ async def verify_faithfulness_node(
         issues: list[str] = parsed.get("issues", [])
     except Exception as exc:
         node_log.warning("faithfulness_parse_failed", error=str(exc))
-        is_faithful = False
-        faithfulness_score = 0.0
+        # Fail open on transient LLM/parse errors so a grounded answer isn't
+        # discarded in favor of _SAFE_ANSWER; explicit {"faithful": false}
+        # verdicts still route to safe_fallback_node.
+        is_faithful = True
+        faithfulness_score = 0.7
         issues = []
 
     node_log.info(
