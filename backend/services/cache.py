@@ -226,9 +226,12 @@ class QueryCacheManager:
 
             Returns ``None`` when no suitable cached answer exists.
         """
+        if doc_ids:
+            return None
+
         t0 = time.monotonic()
         canonical_norm = _canonical_normalize(question)
-        canonical_hash = _sha256_hex(user_email, canonical_norm, doc_ids=doc_ids)
+        canonical_hash = _sha256_hex(user_email, canonical_norm)
         log = self._log.bind(user_email=user_email, canonical_key=canonical_norm[:20])
 
         from backend.services.database import as_store
@@ -251,9 +254,6 @@ class QueryCacheManager:
             }
 
         # Semantic lookup is not doc_ids-scoped; skip when filtering to specific docs.
-        if doc_ids:
-            return None
-
         try:
             embedding = await self._embedder.embed_query(question)
         except Exception as exc:
@@ -293,12 +293,12 @@ class QueryCacheManager:
     ) -> None:
         """Persist an LLM answer in ``rag_query_cache`` under its canonical hash."""
         log = self._log.bind(user_email=user_email)
-        if _is_poisoned_answer(answer):
-            log.info("cache_store_skipped_poisoned_answer")
+        if doc_ids or _is_poisoned_answer(answer):
+            log.info("cache_store_skipped", scoped=bool(doc_ids))
             return
 
         canonical_norm = _canonical_normalize(question)
-        canonical_hash = _sha256_hex(user_email, canonical_norm, doc_ids=doc_ids)
+        canonical_hash = _sha256_hex(user_email, canonical_norm)
 
         cache_id = canonical_hash
 

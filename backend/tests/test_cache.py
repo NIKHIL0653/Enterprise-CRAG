@@ -259,7 +259,7 @@ async def test_cache_rejects_and_purges_poisoned_fallback_answers(tmp_path) -> N
 
 @pytest.mark.asyncio
 async def test_cache_scopes_by_doc_ids(tmp_path) -> None:
-    """Verify doc_ids-scoped cache entries do not leak across different doc scopes."""
+    """Verify doc_ids-scoped queries bypass cache so they never leak into unscoped semantic lookups."""
     from backend.services.cache import QueryCacheManager
     from backend.services.embedded_store import EmbeddedVectorStore
 
@@ -277,7 +277,7 @@ async def test_cache_scopes_by_doc_ids(tmp_path) -> None:
         doc_ids=["doc1"],
     )
 
-    assert await cache.lookup("Summarize policy", "alice@acme.com", doc_ids=["doc1"]) is not None
+    assert await cache.lookup("Summarize policy", "alice@acme.com", doc_ids=["doc1"]) is None
     assert await cache.lookup("Summarize policy", "alice@acme.com", doc_ids=["doc2"]) is None
     assert await cache.lookup("Summarize policy", "alice@acme.com") is None
 
