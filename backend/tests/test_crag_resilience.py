@@ -56,6 +56,7 @@ async def test_circuit_breaker_skips_tripped_primary_provider() -> None:
          patch("backend.agent.nodes.settings") as mock_settings:
         mock_settings.GEMINI_MODEL = "models/bad-model"
         mock_settings.GEMINI_FALLBACK_MODEL = ""
+        mock_settings.GROQ_API_KEY = ""
         mock_settings.NVIDIA_API_KEY = "nvapi-test"
         mock_settings.NVIDIA_FAST_MODEL = "nvidia/test"
         mock_nim.return_value = ("ok", {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7})
@@ -86,6 +87,7 @@ async def test_grade_relevance_uses_standalone_question_and_rerank_fallback() ->
     with patch("backend.agent.nodes.settings") as mock_settings:
         mock_settings.GEMINI_MODEL = "models/gemini-3-flash-preview"
         mock_settings.GEMINI_FALLBACK_MODEL = ""
+        mock_settings.GROQ_API_KEY = ""
         mock_settings.NVIDIA_API_KEY = ""
         mock_settings.RELEVANCE_THRESHOLD = 0.5
         mock_settings.COHERE_FAST_PASS_THRESHOLD = 0.95
@@ -133,6 +135,7 @@ async def test_verify_faithfulness_fails_open_on_parse_error_but_respects_explic
         mock_settings.FAITHFULNESS_CHECK_ENABLED = True
         mock_settings.GEMINI_MODEL = "models/gemini-3-flash-preview"
         mock_settings.GEMINI_FALLBACK_MODEL = ""
+        mock_settings.GROQ_API_KEY = ""
         mock_settings.NVIDIA_API_KEY = ""
         mock_settings.GEMINI_INPUT_COST_PER_M = 0.075
         mock_settings.GEMINI_OUTPUT_COST_PER_M = 0.30
@@ -190,6 +193,7 @@ async def test_generate_answer_never_returns_empty_on_truncated_reasoning() -> N
     with patch("backend.agent.nodes.settings") as mock_settings:
         mock_settings.GEMINI_MODEL = "models/gemini-3-flash-preview"
         mock_settings.GEMINI_FALLBACK_MODEL = ""
+        mock_settings.GROQ_API_KEY = ""
         mock_settings.NVIDIA_API_KEY = ""
         mock_settings.GEMINI_INPUT_COST_PER_M = 0.075
         mock_settings.GEMINI_OUTPUT_COST_PER_M = 0.30
@@ -199,4 +203,64 @@ async def test_generate_answer_never_returns_empty_on_truncated_reasoning() -> N
         )
     assert out["answer"] == _SAFE_ANSWER
     _llm_breaker.reset()
+
+
+def test_extract_json_handles_control_characters() -> None:
+    """Verify _extract_json tolerates raw newlines inside JSON string values."""
+    raw = '{"faithfulness": 0.9, "reasoning": "Line one\nLine two"}'
+    parsed = _extract_json(raw)
+    assert parsed["faithfulness"] == 0.9
+    assert "Line two" in parsed["reasoning"]
+
+
+@pytest.mark.asyncio
+async def test_cohere_reranker_falls_back_to_rrf_on_api_error() -> None:
+    """Verify CohereReranker falls back to RRF order instead of crashing on API errors."""
+    from backend.retrieval.reranker import CohereReranker
+
+    reranker = CohereReranker(api_key="test-key")
+    reranker._client = MagicMock()
+    reranker._client.rerank = AsyncMock(side_effect=RuntimeError("429 too many requests"))
+
+    chunks = [_chunk("c1"), _chunk("c2"), _chunk("c3")]
+    with patch("backend.retrieval.reranker.asyncio.sleep", new_callable=AsyncMock):
+        out = await reranker.rerank(query="meal allowance", chunks=chunks, top_n=2)
+
+    assert [c.chunk_id for c in out] == ["c1", "c2"]
+    assert reranker._client.rerank.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_groq_failover_chain_before_nvidia_nim() -> None:
+    """Verify Groq is tried before NVIDIA NIM when Gemini fails, and falls through if Groq fails."""
+    _llm_breaker.reset()
+    failing_client = MagicMock()
+    failing_client.generate_content_async = AsyncMock(side_effect=RuntimeError("429 quota"))
+
+    with patch("backend.agent.nodes._groq_generate_with_usage", new_callable=AsyncMock) as mock_groq, \
+         patch("backend.agent.nodes._nvidia_nim_generate_with_usage", new_callable=AsyncMock) as mock_nim, \
+         patch("backend.agent.nodes.asyncio.sleep", new_callable=AsyncMock), \
+         patch("backend.agent.nodes.settings") as mock_settings:
+        mock_settings.GEMINI_MODEL = "models/gemini-3-flash-preview"
+        mock_settings.GEMINI_FALLBACK_MODEL = ""
+        mock_settings.GROQ_API_KEY = "gsk-test"
+        mock_settings.GROQ_FAST_MODEL = "openai/gpt-oss-20b"
+        mock_settings.NVIDIA_API_KEY = "nvapi-test"
+        mock_settings.NVIDIA_FAST_MODEL = "nvidia/test"
+
+        mock_groq.return_value = ("groq-ok", {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7})
+        text1, _ = await _gemini_generate_with_usage(failing_client, "hi")
+        assert text1 == "groq-ok"
+        assert mock_nim.call_count == 0
+
+        # If Groq fails, breaker trips and falls through to NVIDIA NIM
+        mock_groq.side_effect = RuntimeError("429 groq limit")
+        mock_nim.return_value = ("nim-ok", {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7})
+        text2, _ = await _gemini_generate_with_usage(failing_client, "hi again")
+        assert text2 == "nim-ok"
+        assert _llm_breaker.is_open("groq")
+
+    _llm_breaker.reset()
+
+
 

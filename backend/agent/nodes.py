@@ -72,7 +72,7 @@ def _extract_json(text: str) -> dict[str, Any]:
         ValueError: If no valid JSON object is found in *text*.
     """
     cleaned = _CODE_FENCE_RE.sub("", _strip_reasoning(text)).strip()
-    decoder = json.JSONDecoder()
+    decoder = json.JSONDecoder(strict=False)
     for idx, ch in enumerate(cleaned):
         if ch != "{":
             continue
@@ -117,41 +117,72 @@ class _ProviderCircuitBreaker:
 _llm_breaker = _ProviderCircuitBreaker(cooldown_seconds=60.0)
 
 
-async def _nvidia_nim_generate_with_usage(prompt: str) -> tuple[str, dict[str, int]]:
-    """Call NVIDIA NIM OpenAI-compatible chat completions as a fast failover."""
-    api_key = settings.NVIDIA_API_KEY.strip()
-    if not api_key:
-        raise RuntimeError("NVIDIA_API_KEY is not configured.")
+async def _openai_compat_generate_with_usage(
+    prompt: str,
+    *,
+    base_url: str,
+    api_key: str,
+    model: str,
+    provider_name: str,
+    timeout_s: float = 20.0,
+) -> tuple[str, dict[str, Any]]:
+    """Call an OpenAI-compatible ``/chat/completions`` endpoint as failover."""
+    key = api_key.strip()
+    if not key:
+        raise RuntimeError(f"{provider_name} API key is not configured.")
 
-    url = f"{settings.NVIDIA_BASE_URL.rstrip('/')}/chat/completions"
+    url = f"{base_url.rstrip('/')}/chat/completions"
     payload = {
-        "model": settings.NVIDIA_FAST_MODEL,
+        "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.1,
         "max_tokens": 2048,
     }
     headers = {
-        "Authorization": f"Bearer {api_key}",
+        "Authorization": f"Bearer {key}",
         "Content-Type": "application/json",
     }
-    async with httpx.AsyncClient(timeout=20.0) as client:
+    async with httpx.AsyncClient(timeout=timeout_s) as client:
         resp = await client.post(url, json=payload, headers=headers)
         resp.raise_for_status()
         data = resp.json()
 
     text = _strip_reasoning(data["choices"][0]["message"]["content"] or "")
     if not text:
-        raise RuntimeError("NVIDIA NIM returned an empty response.")
+        raise RuntimeError(f"{provider_name} returned an empty response.")
     raw_usage = data.get("usage") or {}
     prompt_tok = int(raw_usage.get("prompt_tokens") or max(1, len(prompt.split())))
     comp_tok = int(raw_usage.get("completion_tokens") or max(1, len(text.split())))
-    usage = {
+    usage: dict[str, Any] = {
         "prompt_tokens": prompt_tok,
         "completion_tokens": comp_tok,
         "total_tokens": int(raw_usage.get("total_tokens") or (prompt_tok + comp_tok)),
-        "model": settings.NVIDIA_FAST_MODEL,
+        "model": model,
     }
     return text, usage
+
+
+async def _nvidia_nim_generate_with_usage(prompt: str) -> tuple[str, dict[str, Any]]:
+    """Call NVIDIA NIM OpenAI-compatible chat completions as a fast failover."""
+    return await _openai_compat_generate_with_usage(
+        prompt,
+        base_url=settings.NVIDIA_BASE_URL,
+        api_key=settings.NVIDIA_API_KEY,
+        model=settings.NVIDIA_FAST_MODEL,
+        provider_name="NVIDIA NIM",
+    )
+
+
+async def _groq_generate_with_usage(prompt: str) -> tuple[str, dict[str, Any]]:
+    """Call Groq OpenAI-compatible chat completions as an ultra-fast failover."""
+    return await _openai_compat_generate_with_usage(
+        prompt,
+        base_url=settings.GROQ_BASE_URL,
+        api_key=settings.GROQ_API_KEY,
+        model=settings.GROQ_FAST_MODEL,
+        provider_name="Groq",
+        timeout_s=15.0,
+    )
 
 
 def _extract_gemini_usage(response: Any, prompt: str, text: str, model_name: str) -> dict[str, Any]:
@@ -234,14 +265,30 @@ async def _gemini_generate_with_usage(
                 "gemini_fallback_failed", model=fallback_model, error=str(fb_exc)
             )
 
-    # Fallback 2: NVIDIA NIM fast lightweight model
-    if settings.NVIDIA_API_KEY.strip():
+    # Fallback 2: Groq ultra-fast inference
+    if settings.GROQ_API_KEY.strip() and not _llm_breaker.is_open("groq"):
+        try:
+            text, usage = await _groq_generate_with_usage(prompt)
+            log.info("groq_failover_succeeded", model=settings.GROQ_FAST_MODEL)
+            return text, usage
+        except Exception as groq_exc:
+            last_exc = groq_exc
+            _llm_breaker.trip("groq", str(groq_exc)[:160])
+            log.warning(
+                "groq_failover_failed",
+                model=settings.GROQ_FAST_MODEL,
+                error=str(groq_exc),
+            )
+
+    # Fallback 3: NVIDIA NIM fast lightweight model
+    if settings.NVIDIA_API_KEY.strip() and not _llm_breaker.is_open("nvidia_nim"):
         try:
             text, usage = await _nvidia_nim_generate_with_usage(prompt)
             log.info("nvidia_nim_failover_succeeded", model=settings.NVIDIA_FAST_MODEL)
             return text, usage
         except Exception as nv_exc:
             last_exc = nv_exc
+            _llm_breaker.trip("nvidia_nim", str(nv_exc)[:160])
             log.warning(
                 "nvidia_nim_failover_failed",
                 model=settings.NVIDIA_FAST_MODEL,
@@ -955,8 +1002,10 @@ async def verify_faithfulness_node(
 
     context = _build_context(state["relevant_docs"])
     prompt = (
-        "Given the context and the answer, check if every factual claim in the "
-        "answer is supported by the context.\n\n"
+        "Given the context and the answer, check if the factual claims in the "
+        "answer are supported by the context. Do NOT penalize brief parenthetical "
+        "definitions or plain-English clarifications of technical terms if all "
+        "underlying facts are grounded.\n\n"
         f"### Context\n{context}\n\n"
         f"### Answer\n{state['answer']}\n\n"
         'Return JSON: {"faithful": true/false, "score": 0.0-1.0, "issues": [list of unsupported claims]}'

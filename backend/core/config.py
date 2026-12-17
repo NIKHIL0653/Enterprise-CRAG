@@ -71,6 +71,7 @@ class Settings(BaseSettings):
         "COHERE_API_KEY",
         "DATABASE_URL",
         "NVIDIA_API_KEY",
+        "GROQ_API_KEY",
         "LANGFUSE_SECRET_KEY",
         "LANGFUSE_PUBLIC_KEY",
         "GOOGLE_DRIVE_FOLDER_ID",
@@ -113,6 +114,11 @@ class Settings(BaseSettings):
     NVIDIA_API_KEY: str = ""
     NVIDIA_BASE_URL: str = "https://integrate.api.nvidia.com/v1"
     NVIDIA_FAST_MODEL: str = "nvidia/nemotron-3.5-lightning-30b-a3b"
+
+    # Groq Failover (OpenAI-compatible ultra-fast inference)
+    GROQ_API_KEY: str = ""
+    GROQ_BASE_URL: str = "https://api.groq.com/openai/v1"
+    GROQ_FAST_MODEL: str = "openai/gpt-oss-20b"
 
     # ------------------------------------------------------------------ #
     # Database                                                              #

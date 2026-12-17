@@ -275,11 +275,10 @@ def compute_mrr(expected_doc_title: str, cited_titles: list[str], category: str 
 
 
 def _extract_judge_json(text: str) -> dict[str, Any]:
-    """Extract JSON object from judge LLM response."""
-    match = re.search(r"\{.*\}", text, re.DOTALL)
-    if not match:
-        raise ValueError(f"No JSON found in judge output: {text!r}")
-    return json.loads(match.group())
+    """Extract JSON object from judge LLM response (tolerates prose & control chars)."""
+    from backend.agent.nodes import _extract_json
+
+    return _extract_json(text)
 
 
 async def llm_judge_sample(
@@ -322,27 +321,19 @@ async def llm_judge_sample(
         contexts=ctx_block,
         answer=answer,
     )
-    max_attempts = 4
-    for attempt in range(max_attempts):
-        try:
-            resp = await llm_client.generate_content_async(prompt)
-            parsed = _extract_judge_json(resp.text.strip())
-            return {
-                "faithfulness": round(max(0.0, min(1.0, float(parsed.get("faithfulness", 0.0)))), 4),
-                "answer_relevance": round(max(0.0, min(1.0, float(parsed.get("answer_relevance", 0.0)))), 4),
-                "answer_correctness": round(max(0.0, min(1.0, float(parsed.get("answer_correctness", 0.0)))), 4),
-                "reasoning": str(parsed.get("reasoning", "")).strip(),
-            }
-        except Exception as exc:
-            err_str = str(exc).lower()
-            is_rate_limit = "429" in err_str or "quota" in err_str or "resourceexhausted" in err_str
-            if is_rate_limit and attempt < max_attempts - 1:
-                delay = 2 ** (attempt + 1)
-                log.warning("llm_judge_rate_limited_retrying", attempt=attempt + 1, delay_s=delay)
-                await asyncio.sleep(delay)
-                continue
-            log.warning("llm_judge_fallback_to_heuristic", error=str(exc))
-            break
+    from backend.agent.nodes import _gemini_generate_with_usage
+
+    try:
+        raw_text, _ = await _gemini_generate_with_usage(llm_client, prompt)
+        parsed = _extract_judge_json(raw_text)
+        return {
+            "faithfulness": round(max(0.0, min(1.0, float(parsed.get("faithfulness", 0.0)))), 4),
+            "answer_relevance": round(max(0.0, min(1.0, float(parsed.get("answer_relevance", 0.0)))), 4),
+            "answer_correctness": round(max(0.0, min(1.0, float(parsed.get("answer_correctness", 0.0)))), 4),
+            "reasoning": str(parsed.get("reasoning", "")).strip(),
+        }
+    except Exception as exc:
+        log.warning("llm_judge_fallback_to_heuristic", error=str(exc))
 
     return {
         "faithfulness": round(compute_faithfulness_score(answer, contexts, category), 4),
@@ -600,13 +591,13 @@ async def run_evaluation(
         raw_results = []
         for s in active_dataset:
             raw_results.append(await evaluate_single_query_graph(rag_graph, s, user_email_override=user_email))
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(5.5)
     else:
         async with httpx.AsyncClient(base_url=api_base_url) as client:
             raw_results = []
             for s in active_dataset:
                 raw_results.append(await evaluate_single_query_http(client, s, user_email_override=user_email))
-                await asyncio.sleep(1.0)
+                await asyncio.sleep(5.5)
 
     llm_client = None
     if not dry_run and judge_mode == "llm":

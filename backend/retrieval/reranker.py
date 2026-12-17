@@ -6,12 +6,13 @@ query and returns the top-N highest-scoring chunks, preserving all original
 """
 from __future__ import annotations
 
+import asyncio
+
 import cohere
 import structlog
 
 from backend.core.config import get_settings
 from backend.models import DocumentChunk
-from backend.retrieval.hybrid_retriever import RetrievalError
 
 log = structlog.get_logger(__name__)
 
@@ -86,19 +87,36 @@ class CohereReranker:
             for chunk in chunks
         ]
 
-        try:
-            response = await self._client.rerank(
-                model=_COHERE_RERANK_MODEL,
-                query=query,
-                documents=documents,
-                top_n=top_n,
-            )
-        except cohere.CohereAPIError as exc:
-            self._log.error("cohere_api_error", status_code=exc.status_code, error=str(exc))
-            raise RetrievalError(f"Cohere rerank API error: {exc}") from exc
-        except Exception as exc:
-            self._log.error("cohere_unexpected_error", error=str(exc))
-            raise RetrievalError(f"Cohere rerank unexpected failure: {exc}") from exc
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                response = await asyncio.wait_for(
+                    self._client.rerank(
+                        model=_COHERE_RERANK_MODEL,
+                        query=query,
+                        documents=documents,
+                        top_n=top_n,
+                    ),
+                    timeout=10.0,
+                )
+                break
+            except Exception as exc:
+                last_exc = exc
+                err_str = str(exc).lower()
+                is_rate_limit = "429" in err_str or "rate limit" in err_str or "too many requests" in err_str
+                if is_rate_limit and attempt == 0:
+                    self._log.warning("cohere_rate_limited_retrying", delay_s=2)
+                    await asyncio.sleep(2.0)
+                    continue
+                self._log.warning(
+                    "cohere_rerank_fallback_to_rrf",
+                    error=str(exc),
+                    returned=min(len(chunks), top_n),
+                )
+                return chunks[:top_n]
+        else:
+            self._log.warning("cohere_rerank_fallback_to_rrf", error=str(last_exc))
+            return chunks[:top_n]
 
         # Sort by relevance_score descending and map back to original chunks.
         reranked_results = sorted(

@@ -56,3 +56,6 @@ data/*.db
 *.db
 *.sqlite
 *.sqlite3
+
+docs/
+railway.json/
