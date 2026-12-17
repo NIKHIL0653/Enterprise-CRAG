@@ -178,7 +178,7 @@ flowchart LR
 |---|---|
 | **API & Streaming** | Python 3.11, FastAPI, Uvicorn, Server-Sent Events (SSE) |
 | **Agent Orchestration** | LangGraph (`StateGraph`), Pydantic v2, `pydantic-settings` |
-| **LLMs & Failover** | Google Gemini (`gemini-3-flash-preview`, `gemini-3.1-flash-lite-preview`), NVIDIA NIM (`nemotron-3.5-lightning-30b-a3b`) |
+| **LLMs & Failover** | Google Gemini (`gemini-3-flash-preview`, `gemini-3.1-flash-lite-preview`), Groq (`llama-3.3-70b-versatile`), NVIDIA NIM (`nemotron-3.5-lightning-30b-a3b`) |
 | **Embeddings & Reranking** | Google `models/gemini-embedding-001` (768d), Cohere `rerank-v3.5` |
 | **Storage & Search** | PostgreSQL 16 (`pgvector` HNSW + GIN FTS), SQLite FTS5 + NumPy (fallback) |
 | **Observability & Evals** | Langfuse v5 OTel, `structlog` JSON logs, custom LLM-as-a-Judge suite |
