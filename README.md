@@ -1,4 +1,4 @@
-# WorkspaceRAG — Enterprise Corrective RAG over Google Workspace
+# WorkspaceRAG — Enterprise Corrective RAG over Google Workspace (google DOCS)
 
 ![CI/CD](https://github.com/NIKHIL0653/Production-CRAG/actions/workflows/ci.yml/badge.svg)
 ![Python 3.11](https://img.shields.io/badge/python-3.11-blue.svg)
@@ -7,9 +7,8 @@
 ![Langfuse](https://img.shields.io/badge/observability-Langfuse%20OTel-black.svg)
 ![License](https://img.shields.io/badge/license-MIT-green.svg)
 
-**WorkspaceRAG** is a production-grade **Corrective Retrieval-Augmented Generation (CRAG)** platform that lets teams query their live Google Drive documents in plain English—with strict access control, cited answers, sub-5ms repeat-query caching, and automated quality gates before every cloud deployment.
+**WorkspaceRAG** lets teams query their live Google Drive documents in plain English with strict access control, cited answers, sub-5ms repeat query caching, and automated quality gates before every cloud deployment.
 
-### Why This Is Not a Demo Project
 Most RAG demos stop at *"embed a PDF and call an LLM."* WorkspaceRAG solves the real-world engineering problems that break RAG in production:
 - **Zero-Stale Knowledge:** Incremental Google Drive sync + webhook support automatically updates changed documents and evicts outdated cached answers.
 - **95%+ Latency & Cost Reduction on Repeat Traffic:** Two-tier caching (exact SHA-256 + semantic vector match) answers repeated or rephrased questions in **< 5ms** without hitting paid LLM APIs.
@@ -21,56 +20,36 @@ Most RAG demos stop at *"embed a PDF and call an LLM."* WorkspaceRAG solves the 
 ## End-to-End Architecture
 
 ```mermaid
-flowchart TD
-    classDef input fill:#f4f4f5,stroke:#18181b,stroke-width:1.5px,color:#18181b;
-    classDef cache fill:#fef3c7,stroke:#d97706,stroke-width:1.5px,color:#18181b;
-    classDef agent fill:#ede9fe,stroke:#6d28d9,stroke-width:1.5px,color:#18181b;
-    classDef db fill:#dcfce7,stroke:#15803d,stroke-width:1.5px,color:#18181b;
-    classDef ops fill:#e0f2fe,stroke:#0369a1,stroke-width:1.5px,color:#18181b;
-
-    subgraph INGEST ["1. Ingestion & Sync Layer"]
-        Drive["Google Drive / Direct Upload<br/>(PDF, DOCX, MD, CSV)"]:::input
-        Sync["Sync Manager<br/>(Timestamp Skip + Stale Cleanup)"]
-        Chunk["Semantic Chunker + Title Context<br/>(512 tok / 50 overlap)"]
-        Emb["Gemini Embedder<br/>(gemini-embedding-001, 768d)"]
-        Drive --> Sync --> Chunk --> Emb
+flowchart TB
+    subgraph INGEST["1 · Ingest and Sync"]
+        direction LR
+        A["Google Drive<br/>+ Uploads"] --> B["Incremental Sync<br/>+ Cache Eviction"] --> C["Chunk<br/>+ Embed"] --> D[("pgvector<br/>+ Full-Text")]
     end
 
-    subgraph STORE ["2. Dual Storage & Two-Tier Cache"]
-        PG[("PostgreSQL 16 + pgvector<br/>HNSW + Multi-Column OR FTS<br/>(Fallback: SQLite FTS5 + NumPy)")]:::db
-        Cache{"Two-Tier Query Cache<br/>T1: SHA-256 Exact (&lt;5ms)<br/>T2: Cosine &le; 0.16 (~400ms)"}:::cache
-        Emb --> PG
-        Sync -.->|"Invalidate on change"| Cache
+    subgraph QUERY["2 · Query (Corrective RAG)"]
+        direction LR
+        Q["Question"] --> K{"2-Tier<br/>Cache"}
+        K -->|Miss| R["Hybrid Search<br/>+ Rerank"]
+        R --> G{"Relevant?"}
+        G -->|Yes| L["Gemini / NIM<br/>Generation"]
+        G -->|"Rewrite once"| R
+        G -->|"Still no"| F["Safe<br/>Fallback"]
+        K -->|Hit| S["Cited<br/>Answer"]
+        L --> S
+        F --> S
     end
 
-    subgraph CRAG ["3. Retrieval, Reranking & CRAG Agent"]
-        UI["FastAPI SSE + Web UI<br/>(http://localhost:8000/chat)"]:::input
-        Intent["Intent Route<br/>(Greeting Bypass / Follow-up Condense)"]:::agent
-        Ret["Hybrid Search (RRF k=60)<br/>+ Cohere rerank-v3.5"]:::agent
-        Grade{"Relevance Gate<br/>(Cohere Fast-Pass or LLM Batch)"}:::agent
-        Rewrite["Corrective Query Rewrite<br/>(Max 1 Retry)"]:::agent
-        Gen["Grounded Answer Generation<br/>(Gemini + Circuit-Breaker Failover)"]:::agent
-        Verify["Optional Faithfulness Guard<br/>&amp; Safe Fallback"]:::agent
-
-        UI --> Cache
-        Cache -->|"Hit"| UI
-        Cache -->|"Miss"| Intent
-        Intent -->|"Chitchat"| UI
-        Intent -->|"Query"| Ret
-        Ret <--> PG
-        Ret --> Grade
-        Grade -->|"Pass"| Gen
-        Grade -->|"Low Score"| Rewrite --> Ret
-        Grade -->|"Retry Exhausted"| Verify
-        Gen --> Verify --> UI
-        Verify -.->|"Store Grounded Only"| Cache
+    subgraph SHIP["3 · Ship and Monitor"]
+        direction LR
+        P["Push to main"] --> T["Lint + Tests"] --> E["Eval Gate"] --> CR["Cloud Run"] --> O["Langfuse<br/>+ Logs"]
     end
 
-    subgraph OPS ["4. Observability & Gated Cloud Run CD"]
-        Obs["Langfuse OTel Traces + Cost<br/>&amp; Cloud Run JSON Logs"]:::ops
-        CICD["GitHub Actions<br/>Lint + 75 Tests + Eval Gate &rarr; Cloud Run"]:::ops
-        UI -.-> Obs
-    end
+    INGEST --> QUERY
+    QUERY --> SHIP
+
+    classDef default fill:#f4f4f5,stroke:#3f3f46,color:#18181b
+    classDef key fill:#ede9fe,stroke:#6d28d9,color:#18181b
+    class K,R,G,E key
 ```
 
 ---
