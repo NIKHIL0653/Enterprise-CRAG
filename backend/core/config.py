@@ -107,7 +107,7 @@ class Settings(BaseSettings):
     GEMINI_API_KEY: str = Field(..., description="Google Gemini API key.")
     GEMINI_MODEL: str = "models/gemini-3-flash-preview"
     GEMINI_FALLBACK_MODEL: str = "models/gemini-3.1-flash-lite-preview"
-    GEMINI_EMBEDDING_MODEL: str = "models/text-embedding-004"
+    GEMINI_EMBEDDING_MODEL: str = "models/gemini-embedding-001"
     EMBEDDING_DIMENSION: int = 768
 
     # NVIDIA NIM Failover (OpenAI-compatible fast lightweight model)

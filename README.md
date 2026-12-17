@@ -148,22 +148,26 @@ flowchart LR
 
 ## Visual Showcase & Production Proof
 
-> Add screenshots in `docs/images/` and uncomment the image tags below to showcase live production evidence.
-
 ### 1. WorkspaceRAG Web UI (Live Q&A, Citations & Telemetry)
- <!--![WorkspaceRAG Chat UI](assets/images/ui_chat.png) -->
+![WorkspaceRAG Chat UI](assets/images/ui_chat.png)
 *Clean monochrome chat interface displaying grounded Markdown answers, source document cards, and real-time latency/token/cost metrics.*
 
 ### 2. Google Cloud Run Observability Logs
-<!-- ![Google Cloud Run Logs](assets/images/cloud_run_logs.png) -->
-*Structured JSON logs in Google Cloud Logging showing request IDs, retrieval counts, Cohere rerank scores, and container health checks.*
+| Metrics & Container Health | Structured Request & Retrieval Logs |
+| :---: | :---: |
+| ![Google Cloud Run Obs](assets/images/cloud_run_1.png) | ![Google Cloud Run Logs](assets/images/cloud_run_2.png) |
+
+*Structured JSON logs and Cloud Run telemetry showing request IDs, retrieval counts, Cohere rerank scores, and container health checks.*
 
 ### 3. LLM Observability Dashboard (Langfuse)
-<!-- ![Langfuse Observability Dashboard](assets/images/langfuse_dashboard.png) -->
+| Distributed Trace & Latency Breakdown | Token Economics & Evaluation Scores |
+| :---: | :---: |
+| ![Langfuse Observability Dashboard](assets/images/langfuse_dashboard1.png) | ![Langfuse Observability Dashboard 2](assets/images/langfuse_dashboard2.png) |
+
 *End-to-end distributed traces in Langfuse capturing node-level latency, token economics, model failover, and evaluation scores.*
 
 ### 4. Automated CI/CD Pipeline (GitHub Actions)
-<!-- ![GitHub Actions CI/CD Workflow](assets/images/github_actions_cicd.png) -->
+![GitHub Actions CI/CD Workflow](assets/images/github_actions_cicd.png)
 *Three-stage gated workflow (`lint-and-test` &rarr; `eval-gate` &rarr; `deploy-cloud-run`) ensuring only verified builds ship to production.*
 
 ---
