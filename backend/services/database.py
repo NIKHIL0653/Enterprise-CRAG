@@ -448,6 +448,21 @@ class PostgresVectorStore:
             res: str = await conn.execute("DELETE FROM rag_query_cache")
         return int(res.split()[-1]) if res else 0
 
+    async def purge_poisoned_cache(self) -> int:
+        """Delete cached fallback/refusal entries written by earlier failed runs."""
+        async with self._pool.acquire() as conn:
+            res: str = await conn.execute(
+                """
+                DELETE FROM rag_query_cache
+                WHERE answer ILIKE '%don''t have sufficient documentation%'
+                   OR answer ILIKE '%don''t have enough documentation%'
+                   OR answer ILIKE '%relevant documents are shared with the rag system%'
+                   OR answer ILIKE '%couldn''t generate a response%'
+                   OR TRIM(answer) = ''
+                """
+            )
+        return int(res.split()[-1]) if res else 0
+
 
 def as_store(pool_or_store: Any) -> Any:
     """Return a unified store adapter if given a raw asyncpg pool (e.g. in tests)."""

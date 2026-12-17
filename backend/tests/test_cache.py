@@ -212,3 +212,72 @@ async def test_cache_with_embedded_store_two_tier(tmp_path) -> None:
 
     hit_after_invalidation = await cache.lookup("What is the remote work policy?", "alice@acme.com")
     assert hit_after_invalidation is None
+
+
+@pytest.mark.asyncio
+async def test_cache_rejects_and_purges_poisoned_fallback_answers(tmp_path) -> None:
+    """Verify poisoned fallback answers are never stored and legacy poisoned rows are evicted on lookup."""
+    from backend.agent.nodes import _SAFE_ANSWER
+    from backend.services.cache import QueryCacheManager, _canonical_normalize, _sha256_hex
+    from backend.services.embedded_store import EmbeddedVectorStore
+
+    embedded_store = EmbeddedVectorStore(tmp_path / "poison_cache.db")
+    mock_embedder = MagicMock()
+    mock_embedder.embed_query = AsyncMock(return_value=[1.0, 0.0, 0.0, 0.0])
+
+    cache = QueryCacheManager(pool=embedded_store, embedder=mock_embedder)
+
+    # 1. store() must refuse _SAFE_ANSWER
+    await cache.store(
+        question="What is the meal allowance?",
+        user_email="alice@acme.com",
+        answer=_SAFE_ANSWER,
+        citations=[],
+        tokens_used=500,
+    )
+    assert await cache.lookup("What is the meal allowance?", "alice@acme.com") is None
+
+    # 2. Simulate a legacy poisoned row already in DB (from an older version)
+    norm = _canonical_normalize("What is the meal allowance?")
+    q_hash = _sha256_hex("alice@acme.com", norm)
+    await embedded_store.store_cache(
+        cache_id=q_hash,
+        query_text=norm,
+        query_hash=q_hash,
+        user_email="alice@acme.com",
+        embedding=[1.0, 0.0, 0.0, 0.0],
+        answer=_SAFE_ANSWER,
+        citations=[],
+        tokens_used=999,
+    )
+
+    # lookup() must reject the poisoned hit and purge it from the store
+    hit = await cache.lookup("What is the meal allowance?", "alice@acme.com")
+    assert hit is None
+    assert await embedded_store.exact_cache_lookup(q_hash, "alice@acme.com") is None
+
+
+@pytest.mark.asyncio
+async def test_cache_scopes_by_doc_ids(tmp_path) -> None:
+    """Verify doc_ids-scoped cache entries do not leak across different doc scopes."""
+    from backend.services.cache import QueryCacheManager
+    from backend.services.embedded_store import EmbeddedVectorStore
+
+    embedded_store = EmbeddedVectorStore(tmp_path / "scoped_cache.db")
+    mock_embedder = MagicMock()
+    mock_embedder.embed_query = AsyncMock(return_value=[1.0, 0.0, 0.0, 0.0])
+
+    cache = QueryCacheManager(pool=embedded_store, embedder=mock_embedder)
+    await cache.store(
+        question="Summarize policy",
+        user_email="alice@acme.com",
+        answer="Scoped summary for doc1.",
+        citations=[{"doc_id": "doc1"}],
+        tokens_used=100,
+        doc_ids=["doc1"],
+    )
+
+    assert await cache.lookup("Summarize policy", "alice@acme.com", doc_ids=["doc1"]) is not None
+    assert await cache.lookup("Summarize policy", "alice@acme.com", doc_ids=["doc2"]) is None
+    assert await cache.lookup("Summarize policy", "alice@acme.com") is None
+

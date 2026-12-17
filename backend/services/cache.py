@@ -124,9 +124,32 @@ def _canonical_normalize(question: str) -> str:
     return q or question.strip().lower()
 
 
-def _sha256_hex(user_email: str, normalized_question: str) -> str:
-    """Compute the SHA-256 hex digest of ``user_email:normalized_question``."""
+_POISONED_ANSWER_PHRASES = (
+    "don't have sufficient documentation",
+    "don't have enough documentation",
+    "relevant documents are shared with the rag system",
+    "couldn't generate a response",
+)
+
+
+def _is_poisoned_answer(answer: str) -> bool:
+    """Return True if *answer* is empty or a fallback/refusal message."""
+    stripped = (answer or "").strip()
+    if not stripped:
+        return True
+    lowered = stripped.lower()
+    return any(phrase in lowered for phrase in _POISONED_ANSWER_PHRASES)
+
+
+def _sha256_hex(
+    user_email: str,
+    normalized_question: str,
+    doc_ids: list[str] | None = None,
+) -> str:
+    """Compute the SHA-256 hex digest of ``user_email:normalized_question`` (and optional ``doc_ids``)."""
     raw = f"{user_email}:{normalized_question}"
+    if doc_ids:
+        raw = f"{raw}|docs={','.join(sorted(doc_ids))}"
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
@@ -173,7 +196,12 @@ class QueryCacheManager:
     # Public API
     # ------------------------------------------------------------------
 
-    async def lookup(self, question: str, user_email: str) -> dict[str, Any] | None:
+    async def lookup(
+        self,
+        question: str,
+        user_email: str,
+        doc_ids: list[str] | None = None,
+    ) -> dict[str, Any] | None:
         """Return a cached answer for *question* / *user_email*, or ``None``.
 
         The method first attempts an **exact match** using the SHA-256 hash of
@@ -200,7 +228,7 @@ class QueryCacheManager:
         """
         t0 = time.monotonic()
         canonical_norm = _canonical_normalize(question)
-        canonical_hash = _sha256_hex(user_email, canonical_norm)
+        canonical_hash = _sha256_hex(user_email, canonical_norm, doc_ids=doc_ids)
         log = self._log.bind(user_email=user_email, canonical_key=canonical_norm[:20])
 
         from backend.services.database import as_store
@@ -208,6 +236,10 @@ class QueryCacheManager:
         store = as_store(self._pool)
         exact_hit = await store.exact_cache_lookup(canonical_hash, user_email)
         if exact_hit is not None:
+            if _is_poisoned_answer(exact_hit.get("answer", "")):
+                log.warning("poisoned_cache_hit_evicted", cache_type="exact", canonical_key=canonical_norm)
+                await self.purge_poisoned(self._pool)
+                return None
             latency_ms = (time.monotonic() - t0) * 1_000
             log.info("cache_hit_exact", canonical_key=canonical_norm, latency_ms=round(latency_ms, 2))
             return {
@@ -218,6 +250,10 @@ class QueryCacheManager:
                 "tokens_saved": exact_hit["tokens_used"],
             }
 
+        # Semantic lookup is not doc_ids-scoped; skip when filtering to specific docs.
+        if doc_ids:
+            return None
+
         try:
             embedding = await self._embedder.embed_query(question)
         except Exception as exc:
@@ -227,6 +263,10 @@ class QueryCacheManager:
         threshold = getattr(settings, "CACHE_SIMILARITY_THRESHOLD", _DEFAULT_SEMANTIC_THRESHOLD)
         sem_hit = await store.semantic_cache_lookup(user_email, embedding, threshold=threshold)
         if sem_hit is not None:
+            if _is_poisoned_answer(sem_hit.get("answer", "")):
+                log.warning("poisoned_cache_hit_evicted", cache_type="semantic", canonical_key=canonical_norm)
+                await self.purge_poisoned(self._pool)
+                return None
             latency_ms = (time.monotonic() - t0) * 1_000
             log.info("cache_hit_semantic", latency_ms=round(latency_ms, 2))
             return {
@@ -249,20 +289,16 @@ class QueryCacheManager:
         answer: str,
         citations: list[dict[str, Any]],
         tokens_used: int,
+        doc_ids: list[str] | None = None,
     ) -> None:
-        """Persist an LLM answer in ``rag_query_cache`` under its canonical hash.
-
-        Args:
-            question: The raw user question.
-            user_email: E-mail address of the authenticated user.
-            answer: The full LLM-generated answer string.
-            citations: List of source-chunk citation dicts.
-            tokens_used: Total tokens consumed to produce the answer.
-        """
+        """Persist an LLM answer in ``rag_query_cache`` under its canonical hash."""
         log = self._log.bind(user_email=user_email)
+        if _is_poisoned_answer(answer):
+            log.info("cache_store_skipped_poisoned_answer")
+            return
 
         canonical_norm = _canonical_normalize(question)
-        canonical_hash = _sha256_hex(user_email, canonical_norm)
+        canonical_hash = _sha256_hex(user_email, canonical_norm, doc_ids=doc_ids)
 
         cache_id = canonical_hash
 
@@ -302,3 +338,16 @@ class QueryCacheManager:
         except asyncpg.PostgresError as exc:
             self._log.error("cache_invalidation_db_error", error=str(exc))
             raise
+
+    async def purge_poisoned(self, pool: Any) -> int:
+        """Delete any fallback/refusal rows from ``rag_query_cache``."""
+        from backend.services.database import as_store
+
+        try:
+            purged = await as_store(pool).purge_poisoned_cache()
+            if purged:
+                self._log.info("poisoned_cache_purged", deleted_count=purged)
+            return purged
+        except Exception as exc:
+            self._log.warning("poisoned_cache_purge_failed", error=str(exc))
+            return 0

@@ -588,6 +588,24 @@ class EmbeddedVectorStore:
         """Invalidate query cache entries."""
         return await asyncio.to_thread(self._sync_invalidate_cache, doc_id)
 
+    def _sync_purge_poisoned_cache(self) -> int:
+        with self._lock, self._get_connection() as conn:
+            cursor = conn.execute(
+                """
+                DELETE FROM rag_query_cache
+                WHERE LOWER(answer) LIKE '%don''t have sufficient documentation%'
+                   OR LOWER(answer) LIKE '%don''t have enough documentation%'
+                   OR LOWER(answer) LIKE '%relevant documents are shared with the rag system%'
+                   OR LOWER(answer) LIKE '%couldn''t generate a response%'
+                   OR TRIM(answer) = '';
+                """
+            )
+            return cursor.rowcount
+
+    async def purge_poisoned_cache(self) -> int:
+        """Delete cached fallback/refusal entries written by earlier failed runs."""
+        return await asyncio.to_thread(self._sync_purge_poisoned_cache)
+
 
 _GLOBAL_STORE: EmbeddedVectorStore | None = None
 

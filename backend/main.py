@@ -116,6 +116,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # 3b. Query cache (two-tier: SHA-256 exact + pgvector semantic)
     from backend.services.cache import QueryCacheManager
     cache_manager = QueryCacheManager(pool=db_pool, embedder=embedder)
+    await cache_manager.purge_poisoned(db_pool)
 
     app.state.drive_client = drive_client
     app.state.chunker = chunker

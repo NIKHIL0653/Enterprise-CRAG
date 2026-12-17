@@ -81,9 +81,12 @@ async def _stream_rag_response(
     # Cache lookup — short-circuit the pipeline on a hit.
     # ------------------------------------------------------------------
     cache_manager = getattr(request.app.state, "cache_manager", None)
+    has_history = bool(body.history)
 
-    if cache_manager:
-        cached = await cache_manager.lookup(body.question, str(body.user_email))
+    if cache_manager and not has_history:
+        cached = await cache_manager.lookup(
+            body.question, str(body.user_email), doc_ids=body.doc_ids
+        )
         if cached:
             cached_answer: str = cached["answer"]
             for word in cached_answer.replace("\n", "\\n").split(" "):
@@ -194,7 +197,7 @@ async def _stream_rag_response(
         and bool(final_state.get("is_relevant", True))
         and bool(final_state.get("is_faithful", True))
     )
-    if cache_manager and is_cacheable:
+    if cache_manager and is_cacheable and not has_history:
         asyncio.create_task(
             cache_manager.store(
                 question=body.question,
@@ -202,6 +205,7 @@ async def _stream_rag_response(
                 answer=answer,
                 citations=citations,
                 tokens_used=total_tokens or (len(answer.split()) * 2),
+                doc_ids=body.doc_ids,
             )
         )
 
@@ -312,3 +316,19 @@ async def health_check() -> dict[str, str]:
     """
     settings = get_settings()
     return {"status": "ok", "version": settings.APP_VERSION}
+
+
+@router.delete(
+    "/cache",
+    summary="Clear query cache",
+    description="Invalidates all cached query responses in rag_query_cache.",
+    responses={200: {"description": "Cache cleared"}},
+)
+async def clear_query_cache(request: Request) -> dict[str, Any]:
+    """Delete all entries from ``rag_query_cache`` on demand."""
+    cache_manager = getattr(request.app.state, "cache_manager", None)
+    db_pool = getattr(request.app.state, "db_pool", None)
+    if not cache_manager or not db_pool:
+        return {"deleted": 0}
+    deleted = await cache_manager.invalidate_for_docs(db_pool)
+    return {"deleted": deleted}
