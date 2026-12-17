@@ -48,8 +48,11 @@ _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
 
 
 def _strip_reasoning(text: str) -> str:
-    """Remove ``<think>...</think>`` reasoning blocks from model outputs."""
-    return _THINK_BLOCK_RE.sub("", text).strip()
+    """Remove ``<think>...</think>`` (including truncated unclosed ``<think>``) blocks."""
+    cleaned = _THINK_BLOCK_RE.sub("", text)
+    # Handle truncated reasoning where </think> was cut off by max_tokens
+    cleaned = re.sub(r"<think>.*$", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    return cleaned.strip()
 
 
 def _extract_json(text: str) -> dict[str, Any]:
@@ -125,7 +128,7 @@ async def _nvidia_nim_generate_with_usage(prompt: str) -> tuple[str, dict[str, i
         "model": settings.NVIDIA_FAST_MODEL,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.1,
-        "max_tokens": 1024,
+        "max_tokens": 2048,
     }
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -137,6 +140,8 @@ async def _nvidia_nim_generate_with_usage(prompt: str) -> tuple[str, dict[str, i
         data = resp.json()
 
     text = _strip_reasoning(data["choices"][0]["message"]["content"] or "")
+    if not text:
+        raise RuntimeError("NVIDIA NIM returned an empty response.")
     raw_usage = data.get("usage") or {}
     prompt_tok = int(raw_usage.get("prompt_tokens") or max(1, len(prompt.split())))
     comp_tok = int(raw_usage.get("completion_tokens") or max(1, len(text.split())))
@@ -176,6 +181,8 @@ async def _gemini_generate_with_usage(
                     llm_client.generate_content_async(prompt), timeout=10.0
                 )
                 text = response.text.strip()
+                if not text:
+                    raise RuntimeError("Primary Gemini model returned an empty response.")
                 return text, _extract_gemini_usage(
                     response, prompt, text, settings.GEMINI_MODEL
                 )
@@ -216,6 +223,8 @@ async def _gemini_generate_with_usage(
                 fb_client.generate_content_async(prompt), timeout=10.0
             )
             text = response.text.strip()
+            if not text:
+                raise RuntimeError("Fallback Gemini model returned an empty response.")
             log.info("gemini_fallback_succeeded", model=fallback_model)
             return text, _extract_gemini_usage(response, prompt, text, fallback_model)
         except Exception as fb_exc:
@@ -901,6 +910,9 @@ async def generate_answer_node(
     clean_ans = re.sub(r'\$([^$\n]*[\\_{}^][^$\n]*)\$', r'\1', clean_ans)
     clean_ans = re.sub(r'[ \t]+', ' ', clean_ans)
     clean_ans = re.sub(r'\s+([.,;:!?])', r'\1', clean_ans).strip()
+    if not clean_ans:
+        node_log.warning("empty_answer_after_cleanup_using_safe_fallback")
+        clean_ans = _SAFE_ANSWER
 
     node_log.info(
         "node_done",

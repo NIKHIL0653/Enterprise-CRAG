@@ -1,0 +1,14 @@
+.git
+.github
+.ruff_cache
+.pytest_cache
+.venv
+__pycache__
+*.pyc
+.env
+.env.*
+backend/tests
+backend/evals/reports
+data/embedded_rag.db
+credentials
+*.log

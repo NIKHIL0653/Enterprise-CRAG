@@ -54,16 +54,21 @@ gcloud run deploy workspace-rag-api \
   --platform managed \
   --region ${REGION} \
   --allow-unauthenticated \
-  --port 8000 \
   --memory 2Gi \
   --cpu 2 \
-  --set-env-vars "LANGFUSE_HOST=https://cloud.langfuse.com" \
-  --set-secrets "DATABASE_URL=workspace_rag_db_url:latest,GEMINI_API_KEY=gemini_api_key:latest,COHERE_API_KEY=cohere_api_key:latest,LANGFUSE_SECRET_KEY=langfuse_secret_key:latest,LANGFUSE_PUBLIC_KEY=langfuse_public_key:latest"
+  --set-env-vars "LANGFUSE_HOST=https://cloud.langfuse.com,FAITHFULNESS_CHECK_ENABLED=false" \
+  --set-secrets "DATABASE_URL=workspace_rag_db_url:latest,GEMINI_API_KEY=gemini_api_key:latest,COHERE_API_KEY=cohere_api_key:latest,LANGFUSE_SECRET_KEY=langfuse_secret_key:latest,LANGFUSE_PUBLIC_KEY=langfuse_public_key:latest,GOOGLE_SERVICE_ACCOUNT_JSON=google_service_account_json:latest,GOOGLE_DRIVE_FOLDER_ID=google_drive_folder_id:latest"
 
 # 4. Fetch API URL
 API_URL=$(gcloud run services describe workspace-rag-api --platform managed --region ${REGION} --format 'value(status.url)')
 echo "Deployed at ${API_URL}/chat"
 ```
+
+### Automated GitHub Actions -> Cloud Run CD (`.github/workflows/ci.yml`)
+Every push to `main` runs `lint-and-test` -> `eval-gate` -> `deploy-cloud-run` sequentially:
+- **GitHub Secrets (Required for Deploy):** `GCP_PROJECT_ID`, and either `GCP_WORKLOAD_IDENTITY_PROVIDER` + `GCP_SERVICE_ACCOUNT` (OIDC) or `GCP_SA_KEY` (JSON key with Cloud Run Admin, Cloud Build Editor, Storage Admin, and Service Account User roles).
+- **GitHub Secrets (Required for Live Eval Gate):** `GEMINI_API_KEY`, `COHERE_API_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_PUBLIC_KEY`.
+- **GitHub Variables (Optional):** `GCP_REGION` (`us-central1`), `CLOUD_RUN_SERVICE` (`workspace-rag-api`), `LANGFUSE_HOST` (`https://cloud.langfuse.com`).
 
 ---
 

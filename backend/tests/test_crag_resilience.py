@@ -174,3 +174,29 @@ def test_route_faithfulness_preserves_high_score_answers() -> None:
     assert WorkspaceRAGGraph._route_faithfulness({"is_faithful": False, "faithfulness_score": 0.95}) == END
     assert WorkspaceRAGGraph._route_faithfulness({"is_faithful": False, "faithfulness_score": 0.2}) == "fallback"
 
+
+@pytest.mark.asyncio
+async def test_generate_answer_never_returns_empty_on_truncated_reasoning() -> None:
+    """Verify generate_answer_node falls back to _SAFE_ANSWER instead of returning ''."""
+    from backend.agent.nodes import _SAFE_ANSWER, _strip_reasoning, generate_answer_node
+
+    assert _strip_reasoning("<think>truncated reasoning without closing tag") == ""
+
+    _llm_breaker.reset()
+    mock_llm = MagicMock()
+    mock_llm.generate_content_async = AsyncMock(
+        return_value=MagicMock(text="   ", usage_metadata=None)
+    )
+    with patch("backend.agent.nodes.settings") as mock_settings:
+        mock_settings.GEMINI_MODEL = "models/gemini-3-flash-preview"
+        mock_settings.GEMINI_FALLBACK_MODEL = ""
+        mock_settings.NVIDIA_API_KEY = ""
+        mock_settings.GEMINI_INPUT_COST_PER_M = 0.075
+        mock_settings.GEMINI_OUTPUT_COST_PER_M = 0.30
+        out = await generate_answer_node(
+            state={"question": "what is data retention?", "relevant_docs": [_chunk()]},
+            llm_client=mock_llm,
+        )
+    assert out["answer"] == _SAFE_ANSWER
+    _llm_breaker.reset()
+

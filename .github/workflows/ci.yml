@@ -1,4 +1,4 @@
-name: CI
+name: CI/CD — Test, Eval Gate & Cloud Run Deploy
 
 on:
   push:
@@ -10,8 +10,8 @@ env:
   ACTIONS_RUNNER_FORCE_NODE24: "true"
 
 jobs:
-  test:
-    name: Lint, Coverage & Hermetic Evals
+  lint-and-test:
+    name: Lint, Unit Tests & Coverage Gate
     runs-on: ubuntu-latest
 
     steps:
@@ -32,7 +32,7 @@ jobs:
       - name: Run Ruff Linting
         run: ruff check backend/
 
-      - name: Run Unit Tests & Coverage Gate
+      - name: Run Unit Tests & Coverage Gate (>= 60%)
         env:
           PYTHONPATH: .
           GOOGLE_SERVICE_ACCOUNT_JSON: /tmp/fake_service_account.json
@@ -44,7 +44,27 @@ jobs:
           LANGFUSE_PUBLIC_KEY: test_lf_public
         run: pytest backend/tests/ --cov=backend --cov-report=term-missing -v --tb=short
 
-      - name: Validate Eval Pipeline (Dry Run)
+  eval-gate:
+    name: RAG Evaluation Gate
+    needs: lint-and-test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Hermetic Eval Dry-Run
         env:
           PYTHONPATH: .
           GOOGLE_SERVICE_ACCOUNT_JSON: /tmp/fake_service_account.json
@@ -54,4 +74,110 @@ jobs:
           COHERE_API_KEY: test_cohere_key
           LANGFUSE_SECRET_KEY: test_lf_secret
           LANGFUSE_PUBLIC_KEY: test_lf_public
-        run: python backend/evals/run_benchmarks.py --dry-run
+        run: python backend/evals/run_benchmarks.py --dry-run --output-markdown eval_dry_run.md
+
+      - name: Live Golden Dataset Eval Gate
+        env:
+          PYTHONPATH: .
+          GOOGLE_SERVICE_ACCOUNT_JSON: /tmp/unused.json
+          GOOGLE_DRIVE_FOLDER_ID: unused_folder
+          DATABASE_URL: postgresql://unused:unused@localhost:5432/unused
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
+          LANGFUSE_SECRET_KEY: ${{ secrets.LANGFUSE_SECRET_KEY }}
+          LANGFUSE_PUBLIC_KEY: ${{ secrets.LANGFUSE_PUBLIC_KEY }}
+          LANGFUSE_HOST: ${{ vars.LANGFUSE_HOST || 'https://cloud.langfuse.com' }}
+        run: |
+          if [ -n "$GEMINI_API_KEY" ] && [ -n "$COHERE_API_KEY" ]; then
+            python backend/evals/run_benchmarks.py \
+              --mode direct \
+              --ingest-dir data/demo_workspace \
+              --dataset backend/evals/datasets/golden_dataset.jsonl \
+              --output-markdown eval_report.md
+            cat eval_report.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Live eval secrets (GEMINI_API_KEY / COHERE_API_KEY) not set; dry-run gate passed." >> "$GITHUB_STEP_SUMMARY"
+            cp eval_dry_run.md eval_report.md
+          fi
+
+      - name: Upload Evaluation Scorecard
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-scorecard
+          path: eval_report.md
+          if-no-files-found: ignore
+
+  deploy-cloud-run:
+    name: Deploy to Google Cloud Run
+    needs: [lint-and-test, eval-gate]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Validate GCP Deployment Secrets
+        env:
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          GCP_WIF_PROVIDER: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+        run: |
+          if [ -z "$GCP_PROJECT_ID" ]; then
+            echo "::error::Missing GCP_PROJECT_ID secret. Configure GitHub Secrets for Cloud Run deployment."
+            exit 1
+          fi
+          if [ -z "$GCP_WIF_PROVIDER" ] && [ -z "$GCP_SA_KEY" ]; then
+            echo "::error::Missing GCP authentication secret (set GCP_WORKLOAD_IDENTITY_PROVIDER + GCP_SERVICE_ACCOUNT, or GCP_SA_KEY)."
+            exit 1
+          fi
+
+      - name: Authenticate to Google Cloud (WIF)
+        if: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER != '' }}
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Authenticate to Google Cloud (Service Account Key)
+        if: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER == '' }}
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Build and Push Container Image
+        env:
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          SERVICE_NAME: ${{ vars.CLOUD_RUN_SERVICE || 'workspace-rag-api' }}
+        run: |
+          IMAGE="gcr.io/${GCP_PROJECT_ID}/${SERVICE_NAME}:${GITHUB_SHA}"
+          gcloud builds submit --project "${GCP_PROJECT_ID}" --tag "${IMAGE}" .
+          echo "IMAGE_URI=${IMAGE}" >> "$GITHUB_ENV"
+
+      - name: Deploy to Cloud Run
+        id: deploy
+        uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          service: ${{ vars.CLOUD_RUN_SERVICE || 'workspace-rag-api' }}
+          region: ${{ vars.GCP_REGION || 'us-central1' }}
+          image: ${{ env.IMAGE_URI }}
+          flags: >-
+            --allow-unauthenticated
+            --memory=2Gi
+            --cpu=2
+            --set-env-vars=LANGFUSE_HOST=${{ vars.LANGFUSE_HOST || 'https://cloud.langfuse.com' }},FAITHFULNESS_CHECK_ENABLED=false
+            --set-secrets=DATABASE_URL=workspace_rag_db_url:latest,GEMINI_API_KEY=gemini_api_key:latest,COHERE_API_KEY=cohere_api_key:latest,LANGFUSE_SECRET_KEY=langfuse_secret_key:latest,LANGFUSE_PUBLIC_KEY=langfuse_public_key:latest,GOOGLE_SERVICE_ACCOUNT_JSON=google_service_account_json:latest,GOOGLE_DRIVE_FOLDER_ID=google_drive_folder_id:latest
+
+      - name: Post-Deploy Health Smoke Check
+        run: |
+          URL="${{ steps.deploy.outputs.url }}"
+          echo "Verifying ${URL}/api/v1/query/health ..."
+          curl -fsS --retry 3 --retry-delay 5 "${URL}/api/v1/query/health"
+          echo "Deployed successfully at ${URL}/chat" >> "$GITHUB_STEP_SUMMARY"

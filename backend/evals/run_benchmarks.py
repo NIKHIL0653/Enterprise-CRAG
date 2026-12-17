@@ -115,6 +115,7 @@ GOLDEN_DATASET: list[dict[str, Any]] = [
 THRESHOLDS = {
     "faithfulness": 0.80,
     "answer_relevance": 0.75,
+    "answer_correctness": 0.75,
 }
 
 _REFUSAL_KEYWORDS = (
@@ -536,14 +537,17 @@ def format_markdown_scorecard(metrics: dict[str, Any]) -> str:
         "| Metric | Score | Target Threshold | Status |",
         "| :--- | :---: | :---: | :---: |",
     ]
-    for metric in ("faithfulness", "answer_relevance"):
+    for metric in ("faithfulness", "answer_relevance", "answer_correctness"):
         score = metrics.get(metric, 0.0)
         threshold = THRESHOLDS.get(metric, 0.0)
         status = "PASSED" if score >= threshold else "FAILED"
         lines.append(f"| **{metric.replace('_', ' ').title()}** | `{score:.4f}` | `{threshold:.2f}` | **{status}** |")
 
-    if "answer_correctness" in metrics:
-        lines.append(f"| **Answer Correctness** | `{metrics['answer_correctness']:.4f}` | `—` | **INFO** |")
+    if "guardrail_total" in metrics and metrics["guardrail_total"] > 0:
+        g_ok = metrics.get("guardrail_passed", 0) == metrics["guardrail_total"]
+        lines.append(
+            f"| **Guardrail Refusals** | `{metrics.get('guardrail_passed', 0)}/{metrics['guardrail_total']}` | `100%` | **{'PASSED' if g_ok else 'FAILED'}** |"
+        )
     if "context_hit_rate" in metrics:
         lines.append(f"| **Context Hit Rate** | `{metrics['context_hit_rate']:.4f}` | `—` | **INFO** |")
     if "mrr" in metrics:
@@ -714,7 +718,8 @@ async def run_evaluation(
         "num_samples": n,
     }
 
-    all_pass = all(metrics[m] >= t for m, t in THRESHOLDS.items())
+    guardrail_ok = (neg_passed == len(neg_items)) if neg_items else True
+    all_pass = all(metrics[m] >= t for m, t in THRESHOLDS.items()) and guardrail_ok
     metrics["passed"] = all_pass
     metrics["results"] = results
 
@@ -741,8 +746,10 @@ async def run_evaluation(
             threshold = THRESHOLDS[metric]
             status = "PASS" if score >= threshold else "FAIL"
             print(f"  {metric:<25} {score:.4f}  (threshold: {threshold})  [{status}]")
-    print(f"  {'answer_correctness':<25} {metrics['answer_correctness']:.4f}")
     print(f"  {'context_hit_rate':<25} {metrics['context_hit_rate']:.4f}")
+    if neg_items:
+        g_status = "PASS" if guardrail_ok else "FAIL"
+        print(f"  {'guardrails':<25} {neg_passed}/{len(neg_items)}          (threshold: 100%)  [{g_status}]")
     print("-" * 60)
     print(f"  Avg Latency:              {metrics['avg_latency_ms']} ms")
     print(f"  Total Tokens Consumed:    {metrics['total_tokens']}")

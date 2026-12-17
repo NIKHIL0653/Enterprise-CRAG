@@ -634,6 +634,11 @@
         contentEl.classList.remove('cursor-blink');
         sendBtn.disabled = false;
 
+        if (!startedStreaming && !fullAnswer.trim() && contentEl.querySelector('.thinking-label')) {
+          fullAnswer = "I couldn't generate a response for that query. Please try again.";
+          contentEl.innerHTML = `<span class="text-[#666666]">${fullAnswer}</span>`;
+        }
+
         const finalText = fullAnswer.trim();
         if (finalText) {
           chatHistory.push({ role: 'assistant', content: finalText });
