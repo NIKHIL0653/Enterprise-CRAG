@@ -21,7 +21,7 @@ Most RAG demos stop at *"embed a PDF and call an LLM."* WorkspaceRAG solves the 
 ## End-to-End Architecture
 
 ```mermaid
-flowchart TD
+flowchart LR
     classDef input fill:#f4f4f5,stroke:#18181b,stroke-width:1.5px,color:#18181b;
     classDef cache fill:#fef3c7,stroke:#d97706,stroke-width:1.5px,color:#18181b;
     classDef agent fill:#ede9fe,stroke:#6d28d9,stroke-width:1.5px,color:#18181b;
@@ -100,7 +100,7 @@ flowchart LR
 Eliminates single-point database lock-in while cutting repeat query latency by 95%+.
 
 ```mermaid
-flowchart TD
+flowchart LR
     Query["Incoming Query"] --> T1{"Tier-1: Canonical<br/>SHA-256 Hash"}
     T1 -->|"Hit (&lt; 5ms)"| Out["Stream Cached Answer<br/>($0.00 LLM Cost)"]
     T1 -->|"Miss"| T2{"Tier-2: Semantic<br/>Cosine Distance &le; 0.16"}
