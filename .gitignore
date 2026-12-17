@@ -29,9 +29,12 @@ credentials/
 
 # Testing & Coverage
 .pytest_cache/
+.ruff_cache/
 .coverage
 coverage.xml
 htmlcov/
+eval_report.md
+eval_dry_run.md
 
 # Build artifacts
 dist/
@@ -57,9 +60,10 @@ data/*.db
 *.sqlite
 *.sqlite3
 
-.AGENTS.md
-
-.start.bat
-.start.ps1
-
-C:\Users\nikhil\Projects\Enterprise-CRAG\docs
+# Local launchers, scratch docs & agent instructions
+AGENTS.md
+start.bat
+start.ps1
+docs/
+documentation.md
+railway.json
