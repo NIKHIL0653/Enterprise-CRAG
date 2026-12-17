@@ -13,8 +13,8 @@ ENV/
 .env
 .env.local
 .env.production
-!.env.example
-!.env.test
+.env.example
+.env.test
 
 # Google Service Account credentials (NEVER commit)
 credentials/
@@ -57,5 +57,9 @@ data/*.db
 *.sqlite
 *.sqlite3
 
-docs/
-railway.json/
+.AGENTS.md
+
+.start.bat
+.start.ps1
+
+C:\Users\nikhil\Projects\Enterprise-CRAG\docs
