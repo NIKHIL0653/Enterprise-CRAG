@@ -1,0 +1,63 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [4 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+4 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>
+endobj
+5 0 obj
+<< /Length 1761 >>
+stream
+BT
+/F1 10 Tf
+50 760 Td
+14 TL
+(Data Privacy, Compliance & Retention Policy) Tj T*
+(Access Control & Multi-Tenancy) Tj T*
+(WorkspaceRAG enforces document-level Access Control Lists \(ACLs\) synchronized from) Tj T*
+(Google Drive sharing metadata \(?allowed_emails? and ?allowed_domain?\).) Tj T*
+(- Permissions are evaluated at the database query layer before any chunk enters the) Tj T*
+(Cohere reranker or LLM context window.) Tj T*
+(- Directly uploaded local files default to owner-only visibility \(?allowed_emails =) Tj T*
+([owner_email]?\) unless explicitly shared.) Tj T*
+(PII Handling & Telemetry) Tj T*
+(- Prompt & Response Tracing: Langfuse traces capture ?session_id?, ?user_email?, token) Tj T*
+(counts, and latency metrics.) Tj T*
+(- Log Redaction: Application logs \(?structlog? JSON\) must never log raw document) Tj T*
+(body text, OAuth tokens, or API keys. Only ?doc_id?, ?chunk_count?, and ?request_id? are) Tj T*
+(emitted.) Tj T*
+(- Third-Party Subprocessors: Query text and top-5 relevant excerpts are transmitted) Tj T*
+(over TLS 1.3 to Google Gemini \(inference/embeddings\) and Cohere \(reranking\) under) Tj T*
+(zero-data-retention enterprise agreements.) Tj T*
+(Retention & Deletion SLAs) Tj T*
+(Data Store - Retention Period - Deletion Trigger) Tj T*
+(| ?documents? & ?document_chunks? | Until source file is trashed/deleted | Immediate via) Tj T*
+(Drive webhook or ?DELETE? sync |) Tj T*
+(| ?rag_query_cache? | Max 7 days or until source edit | Automatic invalidation on) Tj T*
+(document update |) Tj T*
+(| Application JSON Logs | 90 days \(cold archive 1 year\) | Automated S3/GCS lifecycle) Tj T*
+(policy |) Tj T*
+(| Employee Offboarding | 24 hours from Okta deactivation | HRIS webhook revokes) Tj T*
+(?user_email? access |) Tj T*
+ET
+endstream
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000185 00000 n 
+0000000311 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+2124
+%%EOF

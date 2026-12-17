@@ -1,0 +1,65 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [4 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+4 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>
+endobj
+5 0 obj
+<< /Length 1980 >>
+stream
+BT
+/F1 10 Tf
+50 760 Td
+14 TL
+(WorkspaceRAG API Architecture & Service SLAs) Tj T*
+(System Overview) Tj T*
+(WorkspaceRAG is an internal Corrective Retrieval-Augmented Generation \(CRAG\) platform that) Tj T*
+(indexes Google Workspace documents and local uploads into PostgreSQL 16 \(?pgvector? +) Tj T*
+(?tsvector?\) with a SQLite FTS5 fallback for local development.) Tj T*
+(Core Pipeline Stages) Tj T*
+(1. Two-Tier Query Cache: Checks canonicalized SHA-256 exact matches \(?< 5 ms?\)) Tj T*
+(followed by cosine-similarity semantic cache lookup \(?<= 0.16? distance\).) Tj T*
+(2. Hybrid Retrieval: Runs 768-dimensional dense vector search and PostgreSQL BM25) Tj T*
+(full-text search in parallel, merging top-15 candidates via Reciprocal Rank Fusion \(?RRF) Tj T*
+(k=60?\).) Tj T*
+(3. Cross-Encoder Reranking: Cohere ?rerank-v3.5? scores the 15 fused candidates and) Tj T*
+(retains the top-5 chunks.) Tj T*
+(4. Corrective Guardrails: Concurrent Gemini relevance grading filters low-signal) Tj T*
+(chunks \(?RELEVANCE_THRESHOLD = 0.5?\), and a post-generation faithfulness verifier rejects) Tj T*
+(ungrounded claims.) Tj T*
+(API Endpoints & Rate Limits) Tj T*
+(Endpoint - Method - Rate Limit - P95 Latency SLA) Tj T*
+(?/api/v1/query/? - ?POST? \(SSE\) - 60 req/min per user - 1,200 ms \(uncached\)) Tj T*
+(?/api/v1/sync/upload? - ?POST? - 20 files/min - 5,000 ms \(<= 5 MB\)) Tj T*
+(?/api/v1/sync/full? - ?POST? - 2 req/hour - Async / Best-effort) Tj T*
+(?/api/v1/sync/webhook? - ?POST? - 300 req/min - 250 ms) Tj T*
+(Standard Error Codes) Tj T*
+(- ?ERR_ACL_403?: Requesting ?user_email? is not listed in ?allowed_emails? and does) Tj T*
+(not match ?allowed_domain?.) Tj T*
+(- ?ERR_EMBED_429?: Upstream Gemini Embedding API quota exhausted; ingestion retries) Tj T*
+(with exponential backoff \(max 3 attempts, base delay 2s\).) Tj T*
+(- ?ERR_NO_CONTEXT_200?: All retrieved chunks scored below ?0.5? relevance; returns the) Tj T*
+(safe insufficient-documentation fallback.) Tj T*
+ET
+endstream
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000185 00000 n 
+0000000311 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+2343
+%%EOF

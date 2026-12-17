@@ -1,6 +1,0 @@
-service_name,owner_team,port,language,uptime_slo,primary_store,oncall_channel
-workspace-rag-api,Platform AI,8000,Python 3.11 (FastAPI),99.95%,PostgreSQL 16 + pgvector,#oncall-platform-ai
-workspace-rag-ui,Developer Experience,8501,Python 3.11 (Streamlit),99.50%,Stateless,#oncall-devex
-drive-webhook-ingestor,Data Platform,8080,Python 3.11 (FastAPI),99.90%,Google Drive Changes API,#oncall-data-eng
-evals-nightly-runner,ML Quality,N/A,Python 3.11 (GitHub Actions),99.00%,Langfuse Datasets,#ml-evals-alerts
-postgres-vector-primary,Core Infrastructure,5432,PostgreSQL 16,99.99%,Persistent SSD Volume,#oncall-infra

@@ -151,19 +151,19 @@ flowchart LR
 > Add screenshots in `docs/images/` and uncomment the image tags below to showcase live production evidence.
 
 ### 1. WorkspaceRAG Web UI (Live Q&A, Citations & Telemetry)
-<!-- ![WorkspaceRAG Chat UI](docs/images/ui_chat.png) -->
+ <!--![WorkspaceRAG Chat UI](assets/images/ui_chat.png) -->
 *Clean monochrome chat interface displaying grounded Markdown answers, source document cards, and real-time latency/token/cost metrics.*
 
 ### 2. Google Cloud Run Observability Logs
-<!-- ![Google Cloud Run Logs](docs/images/cloud_run_logs.png) -->
+<!-- ![Google Cloud Run Logs](assets/images/cloud_run_logs.png) -->
 *Structured JSON logs in Google Cloud Logging showing request IDs, retrieval counts, Cohere rerank scores, and container health checks.*
 
 ### 3. LLM Observability Dashboard (Langfuse)
-<!-- ![Langfuse Observability Dashboard](docs/images/langfuse_dashboard.png) -->
+<!-- ![Langfuse Observability Dashboard](assets/images/langfuse_dashboard.png) -->
 *End-to-end distributed traces in Langfuse capturing node-level latency, token economics, model failover, and evaluation scores.*
 
 ### 4. Automated CI/CD Pipeline (GitHub Actions)
-<!-- ![GitHub Actions CI/CD Workflow](docs/images/github_actions_cicd.png) -->
+<!-- ![GitHub Actions CI/CD Workflow](assets/images/github_actions_cicd.png) -->
 *Three-stage gated workflow (`lint-and-test` &rarr; `eval-gate` &rarr; `deploy-cloud-run`) ensuring only verified builds ship to production.*
 
 ---
@@ -196,5 +196,3 @@ docker compose exec -T api ruff check backend/
 docker compose exec -T api pytest backend/tests/ --cov=backend --cov-report=term-missing -q
 docker compose exec -T api python backend/evals/run_benchmarks.py --dry-run
 ```
-
-For Google Cloud Run and GitHub Actions setup, see [deploy/cloud_run.md](deploy/cloud_run.md).
