@@ -20,34 +20,18 @@ Most RAG demos stop at *"embed a PDF and call an LLM."* WorkspaceRAG solves the 
 ## End-to-End Architecture
 
 ```mermaid
-<<<<<<< HEAD
-flowchart LR
-    classDef input fill:#f4f4f5,stroke:#18181b,stroke-width:1.5px,color:#18181b;
-    classDef cache fill:#fef3c7,stroke:#d97706,stroke-width:1.5px,color:#18181b;
-    classDef agent fill:#ede9fe,stroke:#6d28d9,stroke-width:1.5px,color:#18181b;
-    classDef db fill:#dcfce7,stroke:#15803d,stroke-width:1.5px,color:#18181b;
-    classDef ops fill:#e0f2fe,stroke:#0369a1,stroke-width:1.5px,color:#18181b;
-
-    subgraph INGEST ["1. Ingestion & Sync Layer"]
-        Drive["Google Drive / Direct Upload<br/>(PDF, DOCX, MD, CSV)"]:::input
-        Sync["Sync Manager<br/>(Timestamp Skip + Stale Cleanup)"]
-        Chunk["Semantic Chunker + Title Context<br/>(512 tok / 50 overlap)"]
-        Emb["Gemini Embedder<br/>(gemini-embedding-001, 768d)"]
-        Drive --> Sync --> Chunk --> Emb
-=======
 flowchart TB
     subgraph INGEST["1 · Ingest and Sync"]
         direction LR
-        A["Google Drive<br/>+ Uploads"] --> B["Incremental Sync<br/>+ Cache Eviction"] --> C["Chunk<br/>+ Embed"] --> D[("pgvector<br/>+ Full-Text")]
->>>>>>> 876f65961ec5978ea34574af63e44db5706c0c65
+        A["Google Drive<br/>+ Uploads"] --> B["Incremental Sync<br/>+ Cache Eviction"] --> C["Chunk + Contextual<br/>Embed (768d)"] --> D[("pgvector HNSW<br/>+ OR Full-Text")]
     end
 
     subgraph QUERY["2 · Query (Corrective RAG)"]
         direction LR
         Q["Question"] --> K{"2-Tier<br/>Cache"}
-        K -->|Miss| R["Hybrid Search<br/>+ Rerank"]
+        K -->|Miss| R["Hybrid Search<br/>+ Cohere Rerank"]
         R --> G{"Relevant?"}
-        G -->|Yes| L["Gemini / NIM<br/>Generation"]
+        G -->|Yes| L["Gemini / NIM<br/>(Circuit Breaker)"]
         G -->|"Rewrite once"| R
         G -->|"Still no"| F["Safe<br/>Fallback"]
         K -->|Hit| S["Cited<br/>Answer"]
@@ -57,7 +41,7 @@ flowchart TB
 
     subgraph SHIP["3 · Ship and Monitor"]
         direction LR
-        P["Push to main"] --> T["Lint + Tests"] --> E["Eval Gate"] --> CR["Cloud Run"] --> O["Langfuse<br/>+ Logs"]
+        P["Push to main"] --> T["Lint + 75 Tests"] --> E["Eval Gate"] --> CR["Cloud Run"] --> O["Langfuse<br/>+ Logs"]
     end
 
     INGEST --> QUERY
