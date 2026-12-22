@@ -160,16 +160,20 @@ jobs:
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@v2
 
-      - name: Build and Push Container Image
+      - name: Build and Push Container Image (GitHub Runner — $0 Cloud Build)
         env:
           GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
           SERVICE_NAME: ${{ vars.CLOUD_RUN_SERVICE || 'workspace-rag-api' }}
         run: |
+          gcloud auth configure-docker gcr.io --quiet
           IMAGE="gcr.io/${GCP_PROJECT_ID}/${SERVICE_NAME}:${GITHUB_SHA}"
-          gcloud builds submit --project "${GCP_PROJECT_ID}" --tag "${IMAGE}" .
+          LATEST="gcr.io/${GCP_PROJECT_ID}/${SERVICE_NAME}:latest"
+          docker build -t "${IMAGE}" -t "${LATEST}" .
+          docker push "${IMAGE}"
+          docker push "${LATEST}"
           echo "IMAGE_URI=${IMAGE}" >> "$GITHUB_ENV"
 
-      - name: Deploy to Cloud Run
+      - name: Deploy to Cloud Run (Scale-to-Zero Cost-Optimized)
         id: deploy
         uses: google-github-actions/deploy-cloudrun@v2
         with:
@@ -178,10 +182,25 @@ jobs:
           image: ${{ env.IMAGE_URI }}
           flags: >-
             --allow-unauthenticated
-            --memory=2Gi
-            --cpu=2
+            --min-instances=0
+            --max-instances=3
+            --memory=512Mi
+            --cpu=1
+            --cpu-throttling
+            --concurrency=80
             --set-env-vars=LANGFUSE_HOST=${{ vars.LANGFUSE_HOST || 'https://cloud.langfuse.com' }},FAITHFULNESS_CHECK_ENABLED=false
             --set-secrets=DATABASE_URL=workspace_rag_db_url:latest,GEMINI_API_KEY=gemini_api_key:latest,COHERE_API_KEY=cohere_api_key:latest,GROQ_API_KEY=groq_api_key:latest,NVIDIA_API_KEY=nvidia_api_key:latest,LANGFUSE_SECRET_KEY=langfuse_secret_key:latest,LANGFUSE_PUBLIC_KEY=langfuse_public_key:latest,GOOGLE_SERVICE_ACCOUNT_JSON=google_service_account_json:latest,GOOGLE_DRIVE_FOLDER_ID=google_drive_folder_id:latest
+
+      - name: Prune Old Container Images (Keep Latest 2)
+        env:
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          SERVICE_NAME: ${{ vars.CLOUD_RUN_SERVICE || 'workspace-rag-api' }}
+        run: |
+          REPO="gcr.io/${GCP_PROJECT_ID}/${SERVICE_NAME}"
+          OLD_DIGESTS=$(gcloud container images list-tags "${REPO}" --filter='-tags:latest' --sort-by='~timestamp' --format='get(digest)' | tail -n +3)
+          for d in $OLD_DIGESTS; do
+            gcloud container images delete "${REPO}@${d}" --force-delete-tags --quiet || true
+          done
 
       - name: Post-Deploy Health Smoke Check
         run: |

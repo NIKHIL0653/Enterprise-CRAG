@@ -357,7 +357,10 @@
     }
 
     loadDocuments();
-    setInterval(loadDocuments, 30000);
+    // Refresh only when tab is visible (every 5m) so idle background tabs let Cloud Run scale to 0.
+    setInterval(() => {
+      if (!document.hidden) loadDocuments();
+    }, 300000);
 
     // ── Sync ─────────────────────────────────────────────────────────────
     async function triggerSync() {
