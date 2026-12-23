@@ -83,7 +83,7 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------------ #
     # Application                                                           #
     # ------------------------------------------------------------------ #
-    APP_NAME: str = "WorkspaceRAG"
+    APP_NAME: str = "Workspace RAG"
     APP_VERSION: str = "1.0.0"
     DEBUG: bool = False
     LOG_LEVEL: str = "INFO"

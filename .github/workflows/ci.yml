@@ -3,8 +3,20 @@ name: CI/CD — Test, Eval Gate & Cloud Run Deploy
 on:
   push:
     branches: ["main"]
+    paths-ignore:
+      - "README.md"
+      - "LICENSE"
+      - "*.md"
+      - "docs/**"
+      - "assets/**"
   pull_request:
     branches: ["main"]
+    paths-ignore:
+      - "README.md"
+      - "LICENSE"
+      - "*.md"
+      - "docs/**"
+      - "assets/**"
 
 env:
   ACTIONS_RUNNER_FORCE_NODE24: "true"
@@ -163,7 +175,7 @@ jobs:
       - name: Build and Push Container Image (GitHub Runner — $0 Cloud Build)
         env:
           GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
-          SERVICE_NAME: ${{ vars.CLOUD_RUN_SERVICE || 'workspace-rag-api' }}
+          SERVICE_NAME: ${{ vars.CLOUD_RUN_SERVICE || 'workspace-rag' }}
         run: |
           gcloud auth configure-docker gcr.io --quiet
           IMAGE="gcr.io/${GCP_PROJECT_ID}/${SERVICE_NAME}:${GITHUB_SHA}"
@@ -177,7 +189,7 @@ jobs:
         id: deploy
         uses: google-github-actions/deploy-cloudrun@v2
         with:
-          service: ${{ vars.CLOUD_RUN_SERVICE || 'workspace-rag-api' }}
+          service: ${{ vars.CLOUD_RUN_SERVICE || 'workspace-rag' }}
           region: ${{ vars.GCP_REGION || 'us-central1' }}
           image: ${{ env.IMAGE_URI }}
           flags: >-
@@ -194,7 +206,7 @@ jobs:
       - name: Prune Old Container Images (Keep Latest 2)
         env:
           GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
-          SERVICE_NAME: ${{ vars.CLOUD_RUN_SERVICE || 'workspace-rag-api' }}
+          SERVICE_NAME: ${{ vars.CLOUD_RUN_SERVICE || 'workspace-rag' }}
         run: |
           REPO="gcr.io/${GCP_PROJECT_ID}/${SERVICE_NAME}"
           OLD_DIGESTS=$(gcloud container images list-tags "${REPO}" --filter='-tags:latest' --sort-by='~timestamp' --format='get(digest)' | tail -n +3)

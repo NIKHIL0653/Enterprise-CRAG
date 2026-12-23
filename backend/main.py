@@ -170,7 +170,7 @@ def create_app() -> FastAPI:
         A fully configured :class:`FastAPI` instance ready to be served.
     """
     app = FastAPI(
-        title="WorkspaceRAG API",
+        title="Workspace RAG",
         version=settings.APP_VERSION,
         description=(
             "Retrieval-Augmented Generation over your Google Workspace documents. "
@@ -217,7 +217,7 @@ def create_app() -> FastAPI:
         if frontend_path.exists():
             return FileResponse(frontend_path)
         return {
-            "title": "WorkspaceRAG API",
+            "title": "Workspace RAG",
             "version": settings.APP_VERSION,
             "docs": "/docs",
             "redoc": "/redoc",

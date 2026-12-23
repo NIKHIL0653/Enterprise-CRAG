@@ -1,4 +1,4 @@
-# WorkspaceRAG — Enterprise Corrective RAG over Google Workspace (google DOCS)
+# Workspace RAG — Enterprise Corrective RAG over Google Workspace (Google Docs)
 
 ![CI/CD](https://github.com/NIKHIL0653/Production-CRAG/actions/workflows/ci.yml/badge.svg)
 ![Python 3.11](https://img.shields.io/badge/python-3.11-blue.svg)
@@ -7,9 +7,9 @@
 ![Langfuse](https://img.shields.io/badge/observability-Langfuse%20OTel-black.svg)
 ![License](https://img.shields.io/badge/license-MIT-green.svg)
 
-**WorkspaceRAG** lets teams query their live Google Drive documents in plain English with strict access control, cited answers, sub-5ms repeat query caching, and automated quality gates before every cloud deployment.
+**Workspace RAG** lets teams query their live Google Drive documents in plain English with strict access control, cited answers, sub-5ms repeat query caching, and automated quality gates before every cloud deployment.
 
-Most RAG demos stop at *"embed a PDF and call an LLM."* WorkspaceRAG solves the real-world engineering problems that break RAG in production:
+Most RAG demos stop at *"embed a PDF and call an LLM."* Workspace RAG solves the real-world engineering problems that break RAG in production:
 - **Zero-Stale Knowledge:** Incremental Google Drive sync + webhook support automatically updates changed documents and evicts outdated cached answers.
 - **95%+ Latency & Cost Reduction on Repeat Traffic:** Two-tier caching (exact SHA-256 + semantic vector match) answers repeated or rephrased questions in **< 5ms** without hitting paid LLM APIs.
 - **Self-Healing Retrieval & Multi-Provider Resilience:** Combines HNSW vector search, multi-column keyword search, Cohere cross-encoder reranking, corrective query rewriting, and a TTL circuit breaker across Gemini and NVIDIA NIM.
@@ -148,8 +148,8 @@ flowchart LR
 
 ## Visual Showcase & Production Proof
 
-### 1. WorkspaceRAG Web UI (Live Q&A, Citations & Telemetry)
-![WorkspaceRAG Chat UI](assets/images/ui_chat.png)
+### 1. Workspace RAG Web UI (Live Q&A, Citations & Telemetry)
+![Workspace RAG Chat UI](assets/images/ui_chat.png)
 *Clean monochrome chat interface displaying grounded Markdown answers, source document cards, and real-time latency/token/cost metrics.*
 
 ### 2. Google Cloud Run Observability Logs
