@@ -187,10 +187,6 @@
           class="flex items-center h-7 px-2.5 rounded-md border border-[#eaeaea] bg-white text-[#666666] hover:text-black hover:border-[#111111] transition-colors">
           Clear
         </button>
-        <a href="/docs" target="_blank"
-          class="flex items-center h-7 px-2.5 rounded-md border border-[#eaeaea] bg-white text-[#666666] hover:text-black hover:border-[#111111] transition-colors">
-          API
-        </a>
       </div>
     </header>
 
@@ -266,9 +262,14 @@
       el.style.height = Math.min(el.scrollHeight, 180) + 'px';
     }
 
-    function clearChat() {
+    async function clearChat() {
       chatHistory = [];
       chatInner.innerHTML = welcomeHTML;
+      try {
+        await fetch('/api/v1/query/cache', { method: 'DELETE' });
+      } catch (err) {
+        console.warn('Failed to clear query cache:', err);
+      }
     }
 
     // ── Responsive Collapsible Sidebar ────────────────────────────────────

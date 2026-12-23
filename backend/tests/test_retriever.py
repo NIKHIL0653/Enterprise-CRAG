@@ -84,22 +84,18 @@ async def test_rrf_boosts_chunks_in_both_lists():
 
 @pytest.mark.asyncio
 async def test_retrieve_forwards_doc_ids_to_subsearches() -> None:
-    """Ensure doc_ids parameter is forwarded to both dense and sparse subsearches."""
+    """Ensure doc_ids parameter is forwarded to both store dense and sparse searches."""
     from backend.retrieval.hybrid_retriever import HybridRetriever
+    from backend.services.database import PostgresVectorStore
 
-    mock_pool = MagicMock(spec=["acquire"])
-    mock_conn = MagicMock()
-    mock_acquire = MagicMock()
-    mock_acquire.__aenter__ = AsyncMock(return_value=mock_conn)
-    mock_acquire.__aexit__ = AsyncMock(return_value=None)
-    mock_pool.acquire.return_value = mock_acquire
+    mock_store = MagicMock(spec=PostgresVectorStore)
+    mock_store.dense_search = AsyncMock(return_value=[])
+    mock_store.sparse_search = AsyncMock(return_value=[])
 
     mock_embedder = MagicMock()
     mock_embedder.embed_query = AsyncMock(return_value=[0.1] * 768)
 
-    retriever = HybridRetriever(db_pool=mock_pool, embedder=mock_embedder)
-    retriever._dense_search = AsyncMock(return_value=[])
-    retriever._sparse_search = AsyncMock(return_value=[])
+    retriever = HybridRetriever(db_pool=mock_store, embedder=mock_embedder)
 
     await retriever.retrieve(
         query="remote work policy",
@@ -108,31 +104,32 @@ async def test_retrieve_forwards_doc_ids_to_subsearches() -> None:
         doc_ids=["doc-remote-1", "doc-remote-2"],
     )
 
-    retriever._dense_search.assert_awaited_once_with(
-        mock_conn, [0.1] * 768, "alice@acme.com", 5, doc_ids=["doc-remote-1", "doc-remote-2"], filters=None
+    mock_store.dense_search.assert_awaited_once_with(
+        [0.1] * 768, top_k=5, user_email="alice@acme.com", doc_ids=["doc-remote-1", "doc-remote-2"], filters=None
     )
-    retriever._sparse_search.assert_awaited_once_with(
-        mock_conn, "remote work policy", "alice@acme.com", 5, doc_ids=["doc-remote-1", "doc-remote-2"], filters=None
+    mock_store.sparse_search.assert_awaited_once_with(
+        "remote work policy", top_k=5, user_email="alice@acme.com", doc_ids=["doc-remote-1", "doc-remote-2"], filters=None
     )
 
 
 @pytest.mark.asyncio
-async def test_dense_search_includes_doc_ids_filter() -> None:
-    """Ensure _dense_search appends doc_id = ANY($4::text[]) when doc_ids are passed."""
-    from backend.retrieval.hybrid_retriever import HybridRetriever
+async def test_dense_search_includes_doc_ids_and_domain_acl_filter() -> None:
+    """Ensure PostgresVectorStore.dense_search checks email domain and doc_ids."""
+    from backend.services.database import PostgresVectorStore
 
-    mock_pool = MagicMock()
     mock_conn = AsyncMock()
     mock_conn.fetch = AsyncMock(return_value=[])
+    mock_acquire = MagicMock()
+    mock_acquire.__aenter__ = AsyncMock(return_value=mock_conn)
+    mock_acquire.__aexit__ = AsyncMock(return_value=None)
+    mock_pool = MagicMock()
+    mock_pool.acquire.return_value = mock_acquire
 
-    mock_embedder = MagicMock()
-    retriever = HybridRetriever(db_pool=mock_pool, embedder=mock_embedder)
-
-    await retriever._dense_search(
-        conn=mock_conn,
-        vector=[0.1] * 768,
-        user_email="alice@acme.com",
+    store = PostgresVectorStore(mock_pool)
+    await store.dense_search(
+        query_vector=[0.1] * 768,
         top_k=10,
+        user_email="alice@acme.com",
         doc_ids=["doc123"],
     )
 
@@ -140,26 +137,28 @@ async def test_dense_search_includes_doc_ids_filter() -> None:
     called_sql = mock_conn.fetch.call_args[0][0]
     called_args = mock_conn.fetch.call_args[0][1:]
     assert "c.doc_id = ANY($4::text[])" in called_sql
+    assert "split_part(lower($1), '@', 2) = lower(c.allowed_domain)" in called_sql
     assert called_args == ("alice@acme.com", [0.1] * 768, 10, ["doc123"])
 
 
 @pytest.mark.asyncio
 async def test_dense_search_includes_metadata_filters() -> None:
-    """Ensure _dense_search joins documents and applies mime_type filter."""
-    from backend.retrieval.hybrid_retriever import HybridRetriever
+    """Ensure PostgresVectorStore.dense_search joins documents and applies mime_type filter."""
+    from backend.services.database import PostgresVectorStore
 
-    mock_pool = MagicMock()
     mock_conn = AsyncMock()
     mock_conn.fetch = AsyncMock(return_value=[])
+    mock_acquire = MagicMock()
+    mock_acquire.__aenter__ = AsyncMock(return_value=mock_conn)
+    mock_acquire.__aexit__ = AsyncMock(return_value=None)
+    mock_pool = MagicMock()
+    mock_pool.acquire.return_value = mock_acquire
 
-    mock_embedder = MagicMock()
-    retriever = HybridRetriever(db_pool=mock_pool, embedder=mock_embedder)
-
-    await retriever._dense_search(
-        conn=mock_conn,
-        vector=[0.1] * 768,
-        user_email="alice@acme.com",
+    store = PostgresVectorStore(mock_pool)
+    await store.dense_search(
+        query_vector=[0.1] * 768,
         top_k=5,
+        user_email="alice@acme.com",
         filters={"mime_type": "application/pdf"},
     )
 

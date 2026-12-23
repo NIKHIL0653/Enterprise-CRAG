@@ -39,6 +39,8 @@ class EmbeddedVectorStore:
         if user_email in allowed_emails:
             return True
         if allowed_domain:
+            if allowed_domain == "*":
+                return True
             user_domain = user_email.split("@")[-1].lower() if "@" in user_email else ""
             if user_domain == allowed_domain.lower():
                 return True

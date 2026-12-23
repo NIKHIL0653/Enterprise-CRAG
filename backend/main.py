@@ -23,7 +23,7 @@ from backend.agent import WorkspaceRAGGraph
 from backend.api.middleware import RequestLoggingMiddleware, add_error_handlers
 from backend.api.v1 import query_router, sync_router
 from backend.core.config import get_settings
-from backend.core.logging import get_logger
+from backend.core.logging import configure_logging, get_logger
 from backend.ingestion import SyncManager
 from backend.services.database import PostgresVectorStore, close_pool, create_pool, run_migrations
 
@@ -67,6 +67,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         Control back to the ASGI server while the application is running.
     """
     # ----- Startup -----
+    configure_logging(debug=settings.DEBUG, log_level=settings.LOG_LEVEL)
     logger.info("application_startup_begin", version=settings.APP_VERSION)
 
     # 1. Database pool & fallback
@@ -181,12 +182,11 @@ def create_app() -> FastAPI:
     )
 
     # --- CORS ---
-    # Allow all origins in development; restrict via ALLOWED_ORIGINS in prod.
-    allowed_origins: list[str] = getattr(settings, "ALLOWED_ORIGINS", ["*"])
+    allowed_origins: list[str] = settings.ALLOWED_ORIGINS
     app.add_middleware(
         CORSMiddleware,
         allow_origins=allowed_origins,
-        allow_credentials=True,
+        allow_credentials="*" not in allowed_origins,
         allow_methods=["*"],
         allow_headers=["*"],
     )

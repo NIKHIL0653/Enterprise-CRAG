@@ -11,16 +11,19 @@ Provides two middleware components:
 
 from __future__ import annotations
 
+import hmac
 import time
 import traceback
 import uuid
 from typing import Callable
 
-from fastapi import FastAPI, Request, Response, status
+import structlog
+from fastapi import FastAPI, Header, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.types import ASGIApp
 
+from backend.core.config import get_settings
 from backend.core.exceptions import WorkspaceRAGError
 from backend.core.logging import get_logger
 
@@ -64,32 +67,45 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
         """
         request_id: str = request.headers.get("X-Request-ID") or str(uuid.uuid4())
 
-        bound_logger = logger.bind(
+        structlog.contextvars.bind_contextvars(
             request_id=request_id,
             method=request.method,
             path=request.url.path,
         )
-        bound_logger.info("request_started")
+        logger.info("request_started")
 
         start = time.perf_counter()
         try:
             response: Response = await call_next(request)
         except Exception:
             duration_ms = round((time.perf_counter() - start) * 1000, 2)
-            bound_logger.exception(
-                "request_unhandled_exception", duration_ms=duration_ms
-            )
+            logger.exception("request_unhandled_exception", duration_ms=duration_ms)
             raise
+        else:
+            duration_ms = round((time.perf_counter() - start) * 1000, 2)
+            logger.info(
+                "request_completed",
+                status_code=response.status_code,
+                duration_ms=duration_ms,
+            )
+            response.headers["X-Request-ID"] = request_id
+            return response
+        finally:
+            structlog.contextvars.clear_contextvars()
 
-        duration_ms = round((time.perf_counter() - start) * 1000, 2)
-        bound_logger.info(
-            "request_completed",
-            status_code=response.status_code,
-            duration_ms=duration_ms,
+
+async def require_admin_api_key(
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+) -> None:
+    """Require X-API-Key on mutating admin routes when ADMIN_API_KEY is set."""
+    expected = get_settings().ADMIN_API_KEY.strip()
+    if not expected:
+        return
+    if not x_api_key or not hmac.compare_digest(x_api_key, expected):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing X-API-Key header.",
         )
-
-        response.headers["X-Request-ID"] = request_id
-        return response
 
 
 # ---------------------------------------------------------------------------

@@ -41,51 +41,6 @@ settings = get_settings()
 #: Default cosine-distance threshold (~84%+ semantic similarity).
 _DEFAULT_SEMANTIC_THRESHOLD: float = 0.16
 
-#: SQL used for the semantic-similarity lookup.
-_SEMANTIC_SQL = """
-    SELECT
-        answer,
-        citations,
-        tokens_used,
-        created_at,
-        (embedding <=> $2) AS distance
-    FROM rag_query_cache
-    WHERE user_email = $1
-      AND (embedding <=> $2) < $3
-    ORDER BY embedding <=> $2
-    LIMIT 1
-"""
-
-#: SQL used for the exact-hash lookup.
-_EXACT_SQL = """
-    SELECT
-        answer,
-        citations,
-        tokens_used,
-        created_at
-    FROM rag_query_cache
-    WHERE query_hash = $1
-      AND user_email  = $2
-    LIMIT 1
-"""
-
-#: SQL used to persist a new cache entry.
-_INSERT_SQL = """
-    INSERT INTO rag_query_cache
-        (cache_id, query_text, query_hash, user_email, embedding,
-         answer, citations, tokens_used)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-    ON CONFLICT (cache_id) DO UPDATE
-    SET answer = EXCLUDED.answer,
-        citations = EXCLUDED.citations,
-        embedding = EXCLUDED.embedding,
-        tokens_used = EXCLUDED.tokens_used,
-        created_at = NOW()
-"""
-
-#: SQL used to bulk-invalidate all cached answers (e.g. after a document sync).
-_DELETE_ALL_SQL = "DELETE FROM rag_query_cache"
-
 
 # ---------------------------------------------------------------------------
 # Helpers

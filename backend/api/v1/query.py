@@ -16,10 +16,11 @@ import time
 import uuid
 from typing import Any, AsyncIterator
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 
 from backend.agent import WorkspaceRAGGraph
+from backend.api.middleware import require_admin_api_key
 from backend.core.config import get_settings
 from backend.core.cost import calculate_cache_savings
 from backend.core.exceptions import AuthorizationError, WorkspaceRAGError
@@ -80,10 +81,12 @@ async def _stream_rag_response(
     # ------------------------------------------------------------------
     # Cache lookup — short-circuit the pipeline on a hit.
     # ------------------------------------------------------------------
-    cache_manager = getattr(request.app.state, "cache_manager", None)
-    has_history = bool(body.history)
+    from backend.agent.nodes import _SAFE_ANSWER, _needs_condensation
 
-    if cache_manager and not has_history:
+    cache_manager = getattr(request.app.state, "cache_manager", None)
+    is_contextual_followup = bool(body.history) and _needs_condensation(body.question)
+
+    if cache_manager and not is_contextual_followup:
         cached = await cache_manager.lookup(
             body.question, str(body.user_email), doc_ids=body.doc_ids
         )
@@ -189,15 +192,13 @@ async def _stream_rag_response(
     total_tokens = token_usage.get("total_tokens", 0)
     cost_usd = token_usage.get("total_cost_usd", 0.0)
 
-    from backend.agent.nodes import _SAFE_ANSWER
-
     is_cacheable = (
         bool(answer)
         and answer != _SAFE_ANSWER
         and bool(final_state.get("is_relevant", True))
         and bool(final_state.get("is_faithful", True))
     )
-    if cache_manager and is_cacheable and not has_history:
+    if cache_manager and is_cacheable and not is_contextual_followup:
         asyncio.create_task(
             cache_manager.store(
                 question=body.question,
@@ -320,6 +321,7 @@ async def health_check() -> dict[str, str]:
 
 @router.delete(
     "/cache",
+    dependencies=[Depends(require_admin_api_key)],
     summary="Clear query cache",
     description="Invalidates all cached query responses in rag_query_cache.",
     responses={200: {"description": "Cache cleared"}},

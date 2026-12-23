@@ -338,23 +338,6 @@ async def _traced_generate(
     return await _gemini_generate_with_usage(llm_client, prompt)
 
 
-async def _gemini_generate(llm_client: Any, prompt: str) -> str:
-    """Call the Gemini generate API and return the response text.
-
-    Args:
-        llm_client: A configured ``google.generativeai.GenerativeModel`` instance.
-        prompt: Full prompt string to send.
-
-    Returns:
-        Stripped response text from the model.
-
-    Raises:
-        RuntimeError: If the Gemini call fails.
-    """
-    text, _ = await _gemini_generate_with_usage(llm_client, prompt)
-    return text
-
-
 # ---------------------------------------------------------------------------
 # Conversational intent routing
 # ---------------------------------------------------------------------------
@@ -376,7 +359,7 @@ _AMBIGUOUS_FOLLOWUP_RE = re.compile(
 def _needs_condensation(question: str) -> bool:
     """Return True if a follow-up question likely depends on prior conversation."""
     words = question.split()
-    return len(words) < 6 or bool(_AMBIGUOUS_FOLLOWUP_RE.search(question))
+    return len(words) < 3 or bool(_AMBIGUOUS_FOLLOWUP_RE.search(question))
 
 
 async def intent_route_node(
@@ -555,73 +538,6 @@ async def rewrite_query_node(
 # ---------------------------------------------------------------------------
 # Node: grade_relevance
 # ---------------------------------------------------------------------------
-
-
-async def _grade_single_chunk(
-    chunk: "DocumentChunk",
-    question: str,
-    llm_client: Any,
-    node_log: Any,
-    langfuse_client: Any = None,
-) -> tuple["DocumentChunk", float, bool, dict[str, int]]:
-    """Grade a single document chunk for relevance to the user question.
-
-    This is a module-level helper used by ``grade_relevance_node`` to enable
-    concurrent evaluation via ``asyncio.gather``.
-
-    Args:
-        chunk: The ``DocumentChunk`` to evaluate.
-        question: The user's question string.
-        llm_client: Configured ``google.generativeai.GenerativeModel`` instance.
-        node_log: Bound structlog logger from the calling node.
-        langfuse_client: Optional Langfuse client for child generation tracing.
-
-    Returns:
-        A 4-tuple of ``(chunk, score, is_relevant, usage_dict)``.
-    """
-    prompt = (
-        "You are a document relevance grader.\n"
-        f"Query: {question}\n"
-        f"Document excerpt: {chunk.content}\n"
-        'Reply with a single JSON: {"relevant": true/false, "score": 0.0-1.0}'
-    )
-    usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-    try:
-        if langfuse_client and hasattr(langfuse_client, "start_as_current_observation"):
-            try:
-                with langfuse_client.start_as_current_observation(
-                    name="grade_relevance_chunk",
-                    as_type="generation",
-                    model=settings.GEMINI_MODEL,
-                    input=prompt,
-                ) as gen_span:
-                    raw, usage = await _gemini_generate_with_usage(llm_client, prompt)
-                    gen_span.update(
-                        output=raw,
-                        usage={
-                            "input": usage["prompt_tokens"],
-                            "output": usage["completion_tokens"],
-                            "total": usage["total_tokens"],
-                        },
-                        model=settings.GEMINI_MODEL,
-                    )
-            except Exception:
-                raw, usage = await _gemini_generate_with_usage(llm_client, prompt)
-        else:
-            raw, usage = await _gemini_generate_with_usage(llm_client, prompt)
-
-        parsed = _extract_json(raw)
-        score = float(parsed.get("score", 0.0))
-        is_relevant = bool(parsed.get("relevant", False))
-    except Exception as exc:
-        node_log.warning(
-            "relevance_grade_parse_failed",
-            chunk_id=chunk.chunk_id,
-            error=str(exc),
-        )
-        score = 0.0
-        is_relevant = False
-    return chunk, score, is_relevant, usage
 
 
 async def grade_relevance_node(
@@ -996,9 +912,17 @@ async def verify_faithfulness_node(
         and ``token_usage`` (dict).
     """
     node_log = log.bind(node="verify_faithfulness")
-    node_log.info("node_start")
-
     token_usage = dict(state.get("token_usage") or {})
+
+    if not settings.FAITHFULNESS_CHECK_ENABLED:
+        node_log.info("faithfulness_check_skipped")
+        return {
+            "is_faithful": True,
+            "faithfulness_score": 1.0,
+            "token_usage": token_usage,
+        }
+
+    node_log.info("node_start")
 
     context = _build_context(state["relevant_docs"])
     prompt = (

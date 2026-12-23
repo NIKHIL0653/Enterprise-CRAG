@@ -17,7 +17,11 @@ import structlog
 from backend.core.config import get_settings
 from backend.ingestion.chunker import SemanticMarkdownChunker
 from backend.ingestion.embedder import EmbeddingError, GeminiEmbedder
-from backend.ingestion.google_drive_client import GoogleDriveClient, GoogleDriveError
+from backend.ingestion.google_drive_client import (
+    _SUPPORTED_MIMES,
+    GoogleDriveClient,
+    GoogleDriveError,
+)
 from backend.ingestion.parsers import parse_bytes_to_markdown
 from backend.models.document import Document, DocumentChunk
 
@@ -211,7 +215,7 @@ class SyncManager:
         return deleted
 
     async def run_incremental_sync(
-        self, page_token: str | None
+        self, page_token: str | None = None
     ) -> tuple[dict[str, Any], str]:
         """Sync only files that have changed since the last run.
 
@@ -240,8 +244,8 @@ class SyncManager:
                 f"Failed to list changed files: {exc}", cause=exc
             ) from exc
 
-        # Filter to Google Docs only
-        doc_files = [f for f in files if f.get("mimeType") == _GOOGLE_DOC_MIME]
+        # Filter to supported MIME types matching full sync
+        doc_files = [f for f in files if f.get("mimeType") in _SUPPORTED_MIMES]
         log.info(
             "Changed files fetched",
             total=len(files),
@@ -339,7 +343,7 @@ class SyncManager:
             mime_type=mime_type or "application/octet-stream",
             owner_email=owner_email,
             allowed_emails=[owner_email],
-            allowed_domain="",
+            allowed_domain=None,
             chunks=[],
             last_modified=now,
             synced_at=now,
@@ -367,7 +371,9 @@ class SyncManager:
 
         try:
             from backend.services.cache import QueryCacheManager
-            await QueryCacheManager.invalidate_for_docs(None, self._pool)
+
+            cache_mgr = QueryCacheManager(pool=self._pool, embedder=self._embedder)
+            await cache_mgr.invalidate_for_docs(self._pool)
         except Exception as exc:
             log.warning("cache_invalidation_failed", error=str(exc))
 

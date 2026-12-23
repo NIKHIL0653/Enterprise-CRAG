@@ -9,19 +9,15 @@ import asyncio
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any
 
-import asyncpg
 import structlog
 
+from backend.core.exceptions import RetrievalError
 from backend.models import DocumentChunk
 
 if TYPE_CHECKING:
     pass
 
 log = structlog.get_logger(__name__)
-
-
-class RetrievalError(Exception):
-    """Raised when a retrieval operation fails (DB error, embedding error, etc.)."""
 
 
 class HybridRetriever:
@@ -59,180 +55,6 @@ class HybridRetriever:
     # ------------------------------------------------------------------
     # Private helpers
     # ------------------------------------------------------------------
-
-    @staticmethod
-    def _row_to_chunk(row: asyncpg.Record) -> DocumentChunk:
-        """Deserialise an asyncpg ``Record`` into a ``DocumentChunk``.
-
-        Args:
-            row: A raw database record from document_chunks.
-
-        Returns:
-            Fully populated ``DocumentChunk`` instance.
-        """
-        raw_emb = row["embedding"]
-        parsed_emb: list[float] | None = None
-        if raw_emb is not None:
-            if isinstance(raw_emb, str):
-                parsed_emb = [float(x.strip()) for x in raw_emb.strip("[]").split(",") if x.strip()]
-            else:
-                parsed_emb = [float(x) for x in raw_emb]
-
-        return DocumentChunk(
-            chunk_id=row["chunk_id"],
-            doc_id=row["doc_id"],
-            doc_title=row["doc_title"],
-            source_url=row["source_url"],
-            section_header=row["section_header"],
-            content=row["content"],
-            token_count=row["token_count"],
-            chunk_index=row["chunk_index"],
-            allowed_emails=list(row["allowed_emails"] or []),
-            allowed_domain=row["allowed_domain"],
-            embedding=parsed_emb,
-            created_at=row["created_at"],
-            updated_at=row["updated_at"],
-        )
-
-    async def _dense_search(
-        self,
-        conn: asyncpg.Connection,
-        vector: list[float],
-        user_email: str,
-        top_k: int,
-        doc_ids: list[str] | None = None,
-        filters: dict[str, Any] | None = None,
-    ) -> list[DocumentChunk]:
-        """Execute pgvector cosine-distance nearest-neighbour search.
-
-        Args:
-            conn: Active asyncpg connection.
-            vector: Query embedding vector.
-            user_email: Caller's email address used for access-control filtering.
-            top_k: Maximum number of results to return.
-            doc_ids: Optional list of document IDs to scope search to.
-            filters: Optional dictionary of metadata filters (e.g. mime_type, owner_email).
-
-        Returns:
-            Ranked list of ``DocumentChunk`` objects (closest first).
-
-        Raises:
-            RetrievalError: On any database-level error.
-        """
-        where_clauses = [
-            "(c.allowed_emails @> ARRAY[$1]::text[] OR c.allowed_domain IS NOT NULL)"
-        ]
-        params: list[Any] = [user_email, vector, top_k]
-
-        if doc_ids:
-            params.append(doc_ids)
-            where_clauses.append(f"c.doc_id = ANY(${len(params)}::text[])")
-
-        mime_type = filters.get("mime_type") if filters else None
-        owner_email = filters.get("owner_email") if filters else None
-
-        join_docs = ""
-        if mime_type or owner_email:
-            join_docs = "JOIN documents d ON d.doc_id = c.doc_id"
-            if mime_type:
-                params.append(mime_type)
-                where_clauses.append(f"d.mime_type = ${len(params)}")
-            if owner_email:
-                params.append(owner_email)
-                where_clauses.append(f"d.owner_email = ${len(params)}")
-
-        where_stmt = " AND ".join(where_clauses)
-        sql = f"""
-            SELECT
-                c.chunk_id, c.doc_id, c.doc_title, c.source_url, c.section_header,
-                c.content, c.token_count, c.chunk_index,
-                c.allowed_emails, c.allowed_domain, c.embedding,
-                c.created_at, c.updated_at
-            FROM document_chunks c
-            {join_docs}
-            WHERE {where_stmt}
-            ORDER BY c.embedding <=> $2
-            LIMIT $3
-        """
-        try:
-            rows = await conn.fetch(sql, *params)
-        except Exception as exc:
-            self._log.error("dense_search_failed", error=str(exc))
-            raise RetrievalError(f"Dense search failed: {exc}") from exc
-
-        return [self._row_to_chunk(r) for r in rows]
-
-    async def _sparse_search(
-        self,
-        conn: asyncpg.Connection,
-        query: str,
-        user_email: str,
-        top_k: int,
-        doc_ids: list[str] | None = None,
-        filters: dict[str, Any] | None = None,
-    ) -> list[DocumentChunk]:
-        """Execute PostgreSQL full-text search with ts_rank ordering.
-
-        Args:
-            conn: Active asyncpg connection.
-            query: Raw text query that will be passed to ``plainto_tsquery``.
-            user_email: Caller's email address used for access-control filtering.
-            top_k: Maximum number of results to return.
-            doc_ids: Optional list of document IDs to scope search to.
-            filters: Optional dictionary of metadata filters (e.g. mime_type, owner_email).
-
-        Returns:
-            Ranked list of ``DocumentChunk`` objects (highest ts_rank first).
-
-        Raises:
-            RetrievalError: On any database-level error.
-        """
-        ts_doc = "to_tsvector('english', coalesce(c.doc_title, '') || ' ' || coalesce(c.section_header, '') || ' ' || c.content)"
-        ts_query = "nullif(replace(plainto_tsquery('english', $2)::text, ' & ', ' | '), '')::tsquery"
-        where_clauses = [
-            "(c.allowed_emails @> ARRAY[$1]::text[] OR c.allowed_domain IS NOT NULL)",
-            f"{ts_doc} @@ {ts_query}",
-        ]
-        params: list[Any] = [user_email, query, top_k]
-
-        if doc_ids:
-            params.append(doc_ids)
-            where_clauses.append(f"c.doc_id = ANY(${len(params)}::text[])")
-
-        mime_type = filters.get("mime_type") if filters else None
-        owner_email = filters.get("owner_email") if filters else None
-
-        join_docs = ""
-        if mime_type or owner_email:
-            join_docs = "JOIN documents d ON d.doc_id = c.doc_id"
-            if mime_type:
-                params.append(mime_type)
-                where_clauses.append(f"d.mime_type = ${len(params)}")
-            if owner_email:
-                params.append(owner_email)
-                where_clauses.append(f"d.owner_email = ${len(params)}")
-
-        where_stmt = " AND ".join(where_clauses)
-        sql = f"""
-            SELECT
-                c.chunk_id, c.doc_id, c.doc_title, c.source_url, c.section_header,
-                c.content, c.token_count, c.chunk_index,
-                c.allowed_emails, c.allowed_domain, c.embedding,
-                c.created_at, c.updated_at
-            FROM document_chunks c
-            {join_docs}
-            WHERE {where_stmt}
-            ORDER BY
-                ts_rank({ts_doc}, {ts_query}) DESC
-            LIMIT $3
-        """
-        try:
-            rows = await conn.fetch(sql, *params)
-        except Exception as exc:
-            self._log.error("sparse_search_failed", error=str(exc))
-            raise RetrievalError(f"Sparse search failed: {exc}") from exc
-
-        return [self._row_to_chunk(r) for r in rows]
 
     @staticmethod
     def _rrf_fusion(
@@ -312,24 +134,19 @@ class HybridRetriever:
             self._log.error("embedding_failed", error=str(exc))
             raise RetrievalError(f"Query embedding failed: {exc}") from exc
 
-        # 2. Run both searches in parallel
-        from backend.services.database import PostgresVectorStore
-        from backend.services.embedded_store import EmbeddedVectorStore
+        # 2. Run both searches in parallel through the unified store adapter.
+        from backend.services.database import as_store
 
-        if isinstance(self._pool, (PostgresVectorStore, EmbeddedVectorStore)):
-            dense_task = self._pool.dense_search(vector, top_k=top_k, user_email=user_email, doc_ids=doc_ids, filters=filters)
-            sparse_task = self._pool.sparse_search(query, top_k=top_k, user_email=user_email, doc_ids=doc_ids, filters=filters)
+        store = as_store(self._pool)
+        try:
             dense_results, sparse_results = await asyncio.gather(
-                dense_task, sparse_task, return_exceptions=False
+                store.dense_search(vector, top_k=top_k, user_email=user_email, doc_ids=doc_ids, filters=filters),
+                store.sparse_search(query, top_k=top_k, user_email=user_email, doc_ids=doc_ids, filters=filters),
+                return_exceptions=False,
             )
-        else:
-            async with self._pool.acquire() as conn_dense, self._pool.acquire() as conn_sparse:
-                dense_task = self._dense_search(conn_dense, vector, user_email, top_k, doc_ids=doc_ids, filters=filters)
-                sparse_task = self._sparse_search(conn_sparse, query, user_email, top_k, doc_ids=doc_ids, filters=filters)
-
-                dense_results, sparse_results = await asyncio.gather(
-                    dense_task, sparse_task, return_exceptions=False
-                )
+        except Exception as exc:
+            self._log.error("hybrid_search_failed", error=str(exc))
+            raise RetrievalError(f"Hybrid search failed: {exc}") from exc
 
         self._log.info(
             "retrieve_raw_counts",

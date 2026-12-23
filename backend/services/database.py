@@ -85,7 +85,7 @@ CREATE INDEX IF NOT EXISTS idx_query_cache_hash
     ON rag_query_cache(query_hash);
 
 CREATE INDEX IF NOT EXISTS idx_query_cache_embedding
-    ON rag_query_cache USING ivfflat (embedding vector_cosine_ops) WITH (lists = 20);
+    ON rag_query_cache USING hnsw (embedding vector_cosine_ops);
 """
 
 
@@ -115,9 +115,16 @@ async def create_pool() -> asyncpg.Pool:
         asyncpg.PostgresError: If the pool cannot be established.
     """
     settings = get_settings()
-    log = logger.bind(database_url=settings.DATABASE_URL)
+    log = logger.bind(min_size=5, max_size=20)
 
-    log.info("creating_asyncpg_pool", min_size=5, max_size=20)
+    # Ensure pgvector exists before pooled connections run register_vector() on a fresh DB.
+    bootstrap = await asyncpg.connect(dsn=settings.DATABASE_URL)
+    try:
+        await bootstrap.execute("CREATE EXTENSION IF NOT EXISTS vector;")
+    finally:
+        await bootstrap.close()
+
+    log.info("creating_asyncpg_pool")
     pool: asyncpg.Pool = await asyncpg.create_pool(
         dsn=settings.DATABASE_URL,
         min_size=5,
@@ -310,7 +317,11 @@ class PostgresVectorStore:
         doc_ids: list[str] | None = None,
         filters: dict[str, Any] | None = None,
     ) -> list[DocumentChunk]:
-        where_clauses = ["(c.allowed_emails @> ARRAY[$1]::text[] OR c.allowed_domain IS NOT NULL)"]
+        where_clauses = [
+            "(c.allowed_emails @> ARRAY[$1]::text[] OR c.allowed_domain = '*' "
+            "OR (c.allowed_domain IS NOT NULL AND c.allowed_domain <> '' "
+            "AND split_part(lower($1), '@', 2) = lower(c.allowed_domain)))"
+        ]
         params: list[Any] = [user_email, query_vector, top_k]
         if doc_ids:
             params.append(doc_ids)
@@ -349,7 +360,9 @@ class PostgresVectorStore:
         ts_doc = "to_tsvector('english', coalesce(c.doc_title, '') || ' ' || coalesce(c.section_header, '') || ' ' || c.content)"
         ts_query = "nullif(replace(plainto_tsquery('english', $2)::text, ' & ', ' | '), '')::tsquery"
         where_clauses = [
-            "(c.allowed_emails @> ARRAY[$1]::text[] OR c.allowed_domain IS NOT NULL)",
+            "(c.allowed_emails @> ARRAY[$1]::text[] OR c.allowed_domain = '*' "
+            "OR (c.allowed_domain IS NOT NULL AND c.allowed_domain <> '' "
+            "AND split_part(lower($1), '@', 2) = lower(c.allowed_domain)))",
             f"{ts_doc} @@ {ts_query}",
         ]
         params: list[Any] = [user_email, query, top_k]

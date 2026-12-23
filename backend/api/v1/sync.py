@@ -8,8 +8,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 
+from backend.api.middleware import require_admin_api_key
 from backend.core.logging import get_logger
 from backend.ingestion import SyncManager
 
@@ -25,6 +26,7 @@ router = APIRouter(prefix="/sync", tags=["Sync"])
 
 @router.post(
     "/full",
+    dependencies=[Depends(require_admin_api_key)],
     summary="Trigger a full Google Drive sync",
     description=(
         "Crawls all accessible Google Drive files and upserts them into the "
@@ -55,6 +57,7 @@ async def full_sync(request: Request) -> dict[str, Any]:
 
 @router.post(
     "/incremental",
+    dependencies=[Depends(require_admin_api_key)],
     summary="Trigger an incremental Google Drive sync",
     description=(
         "Fetches only the changes since the last sync using the Drive Changes "
@@ -173,6 +176,7 @@ async def list_documents(request: Request) -> list[dict[str, Any]]:
 
 @router.post(
     "/upload",
+    dependencies=[Depends(require_admin_api_key)],
     summary="Upload and ingest a local document",
     description=(
         "Accepts a file upload (.pdf, .docx, .md, .txt), extracts its text content, "

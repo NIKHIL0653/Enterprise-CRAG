@@ -59,8 +59,7 @@ class Settings(BaseSettings):
         LANGFUSE_PUBLIC_KEY: Langfuse project public key.
         LANGFUSE_HOST: Base URL of the Langfuse server.
 
-        SYNC_POLL_INTERVAL_SECONDS: How often (in seconds) the background
-            sync worker polls Google Drive for changes.
+        SYNC_POLL_INTERVAL_SECONDS: Removed (no background polling worker).
     """
 
     # ------------------------------------------------------------------ #
@@ -88,6 +87,8 @@ class Settings(BaseSettings):
     APP_VERSION: str = "1.0.0"
     DEBUG: bool = False
     LOG_LEVEL: str = "INFO"
+    ALLOWED_ORIGINS: list[str] = ["http://localhost:8000", "http://127.0.0.1:8000"]
+    ADMIN_API_KEY: str = ""
 
     # ------------------------------------------------------------------ #
     # Google                                                                #
@@ -166,11 +167,6 @@ class Settings(BaseSettings):
     GEMINI_OUTPUT_COST_PER_M: float = 0.30
     GEMINI_EMBEDDING_COST_PER_M: float = 0.02
     COHERE_RERANK_COST_PER_K: float = 2.00
-
-    # ------------------------------------------------------------------ #
-    # Background sync                                                       #
-    # ------------------------------------------------------------------ #
-    SYNC_POLL_INTERVAL_SECONDS: int = 60
 
     model_config = SettingsConfigDict(env_file=(".env", ".env.test"), extra="ignore")
 
