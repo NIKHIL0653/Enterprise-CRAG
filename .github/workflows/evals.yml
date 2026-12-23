@@ -11,9 +11,6 @@ on:
         description: "Directory of documents to ingest for direct CI evaluation"
         required: false
         default: "data/demo_workspace"
-  schedule:
-    # Run nightly at 02:00 UTC
-    - cron: "0 2 * * *"
 
 env:
   ACTIONS_RUNNER_FORCE_NODE24: "true"
