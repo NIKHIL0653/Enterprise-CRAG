@@ -1,40 +1,40 @@
-FROM python:3.11-slim
+# Stage 1: install Python dependencies (with compiler toolchain for native wheels)
+FROM python:3.11-slim AS builder
 
-# ── Build arguments ───────────────────────────────────────────────
-ARG APP_HOME=/app
-WORKDIR ${APP_HOME}
-
-# ── System dependencies ───────────────────────────────────────────
-# libpq-dev: required by asyncpg native build
+WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libpq-dev \
     gcc \
     && rm -rf /var/lib/apt/lists/*
 
-# ── Python dependencies (layer-cached before source copy) ─────────
 COPY requirements.txt .
-RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
 
-# ── Application source ────────────────────────────────────────────
+# Stage 2: lean runtime image (no gcc/headers shipped to production)
+FROM python:3.11-slim
+
+ARG APP_HOME=/app
+WORKDIR ${APP_HOME}
+
+# libpq5 is the lightweight runtime library required by asyncpg
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libpq5 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /install /usr/local
 COPY backend/ ./backend/
 COPY frontend/ ./frontend/
 
-# ── Non-root user for security ────────────────────────────────────
+# Run as non-root user for container security
 RUN useradd --create-home --shell /bin/bash appuser && \
     chown -R appuser:appuser ${APP_HOME}
 USER appuser
 
-# ── Runtime configuration ─────────────────────────────────────────
-ENV PYTHONPATH=${APP_HOME}
-ENV PYTHONDONTWRITEBYTECODE=1
-ENV PYTHONUNBUFFERED=1
+ENV PYTHONPATH=${APP_HOME} \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
 
 EXPOSE 8000
 
-# ── Health check ──────────────────────────────────────────────────
-HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
-    CMD python -c "import os, httpx; port = os.getenv('PORT', '8000'); httpx.get(f'http://localhost:{port}/api/v1/query/health').raise_for_status()"
-
-# ── Entry point ───────────────────────────────────────────────────
+# Cloud Run injects PORT; single worker keeps memory within 512Mi limit
 CMD ["sh", "-c", "uvicorn backend.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1 --log-level info"]

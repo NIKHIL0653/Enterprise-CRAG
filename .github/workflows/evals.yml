@@ -42,10 +42,14 @@ jobs:
           GOOGLE_DRIVE_FOLDER_ID: unused_folder
           DATABASE_URL: postgresql://unused:unused@localhost:5432/unused
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
           COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
           LANGFUSE_SECRET_KEY: ${{ secrets.LANGFUSE_SECRET_KEY }}
           LANGFUSE_PUBLIC_KEY: ${{ secrets.LANGFUSE_PUBLIC_KEY }}
           LANGFUSE_HOST: ${{ vars.LANGFUSE_HOST || 'https://cloud.langfuse.com' }}
+          # Match CI eval gate settings to avoid unnecessary faithfulness LLM calls
+          FAITHFULNESS_CHECK_ENABLED: "false"
         run: |
           DATASET="${{ github.event.inputs.dataset || 'backend/evals/datasets/golden_dataset.jsonl' }}"
           INGEST_DIR="${{ github.event.inputs.ingest_dir || 'data/demo_workspace' }}"
